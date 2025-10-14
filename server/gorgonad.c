@@ -2,7 +2,7 @@
 Copyright (c) 2025, Alexander Shcheglov
 All rights reserved. */
 
-#include "gargona_utils.h"
+#include "gorgona_utils.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
