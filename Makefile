@@ -1,7 +1,9 @@
 # Compiler and flags
 CC = gcc
-CFLAGS = -g -Wall -Icommon -DVERSION=\"$(VERSION)\"
+CFLAGS = -g -Wall -Icommon -Iclient -DVERSION=\"$(VERSION)\"
 LDFLAGS = -lssl -lcrypto
+TEST_CFLAGS = $(CFLAGS) $(shell pkg-config --cflags check) -D_XOPEN_SOURCE=700
+TEST_LDFLAGS = $(LDFLAGS) $(shell pkg-config --libs check)
 
 # Version definition from Git tag
 VERSION = $(shell git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//' | tr -d '\n' || echo "0.0.0")
@@ -12,10 +14,15 @@ DEFAULT_CHANGELOG_MSG = New release of gorgona client and server.
 # Source files
 gorgona_SRC = client/gorgona.c client/alert_send.c client/alert_listen.c client/config.c common/encrypt.c
 gorgonaD_SRC = server/gorgonad.c server/gorgona_utils.c server/server_handler.c common/encrypt.c
+TEST_SRC = test/test_config.c test/test_alert_send.c test/test_alert_listen.c test/test_gorgona.c
 
 # Object files
 gorgona_OBJ = $(gorgona_SRC:.c=.o)
 gorgonaD_OBJ = $(gorgonaD_SRC:.c=.o)
+TEST_OBJ = $(TEST_SRC:.c=.o)
+
+# Test executables
+TEST_EXEC = test/test_config test/test_alert_send test/test_alert_listen test/test_gorgona
 
 # Targets
 all: gorgona gorgonad
@@ -30,7 +37,33 @@ gorgonad: $(gorgonaD_OBJ)
 
 # Compile source files to object files
 %.o: %.c
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(TEST_CFLAGS) -c $< -o $@
+
+# Test targets
+test: $(TEST_EXEC)
+	@echo "Running all tests..."
+	@for test in $(TEST_EXEC); do \
+		if [ -f "$$test" ]; then \
+			echo "Running $$test..."; \
+			./$$test || { echo "$$test failed"; exit 1; }; \
+		else \
+			echo "Test $$test not found!"; \
+			exit 1; \
+		fi; \
+	done
+	@echo "All tests completed successfully."
+
+test/test_config: test/test_config.o $(filter-out client/gorgona.o, $(gorgona_OBJ))
+	$(CC) $^ -o $@ $(TEST_LDFLAGS)
+
+test/test_alert_send: test/test_alert_send.o client/alert_send.o client/alert_listen.o
+	$(CC) $^ -o $@ $(TEST_LDFLAGS)
+
+test/test_alert_listen: test/test_alert_listen.o $(filter-out client/gorgona.o common/encrypt.o, $(gorgona_OBJ))
+	$(CC) $^ -o $@ $(TEST_LDFLAGS)
+
+test/test_gorgona: test/test_gorgona.o
+	$(CC) $^ -o $@ $(TEST_LDFLAGS)
 
 # Update debian/changelog with commit messages
 deb-changelog:
@@ -52,9 +85,6 @@ deb-changelog:
 	mv debian/changelog.new debian/changelog; \
 	echo "Changelog updated manually without dch"
 
-
-
-
 # Build Debian packages
 build-packages: deb-changelog
 	@echo "Running build_packages.sh to build Debian packages with version $(VERSION)"
@@ -62,10 +92,10 @@ build-packages: deb-changelog
 
 # Clean up
 clean:
-	rm -f $(gorgona_OBJ) $(gorgonaD_OBJ) gorgona gorgonad
+	rm -f $(gorgona_OBJ) $(gorgonaD_OBJ) $(TEST_OBJ) gorgona gorgonad $(TEST_EXEC)
 
 # Rebuild everything
 rebuild: clean all
 
 # Phony targets
-.PHONY: all clean rebuild deb-changelog build-packages
+.PHONY: all clean rebuild deb-changelog build-packages test
