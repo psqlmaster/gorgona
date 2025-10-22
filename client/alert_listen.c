@@ -421,7 +421,7 @@ int listen_alerts(int argc, char *argv[], int verbose, int execute) {
             printf("Connected to %s:%d\n", config.server_ip, config.server_port);
         }
 
-        /* Form request */
+       /* Form request */
         size_t needed_len = 256;
         char *buffer = malloc(needed_len);
         if (!buffer) {
@@ -435,7 +435,12 @@ int listen_alerts(int argc, char *argv[], int verbose, int execute) {
         if (strcmp(mode, "single") == 0) {
             len = snprintf(buffer, needed_len, "LISTEN|%s|%s", current_pubkey_hash, mode);
         } else if (strcmp(mode, "last") == 0) {
-            len = snprintf(buffer, needed_len, "LISTEN|%s|%s|%d", current_pubkey_hash ? current_pubkey_hash : "", mode, count);
+            // FIX: Правильно формируем запрос когда pubkey_hash_b64 = NULL
+            if (current_pubkey_hash) {
+                len = snprintf(buffer, needed_len, "LISTEN|%s|%s|%d", current_pubkey_hash, mode, count);
+            } else {
+                len = snprintf(buffer, needed_len, "LISTEN||%s|%d", mode, count);
+            }
             if (verbose) {
                 printf("Debug: Forming request with count=%d\n", count);
             }
@@ -445,20 +450,7 @@ int listen_alerts(int argc, char *argv[], int verbose, int execute) {
             } else {
                 len = snprintf(buffer, needed_len, "SUBSCRIBE %s", mode);
             }
-        }
-
-        if (len < 0 || (size_t)len >= needed_len) {
-            fprintf(stderr, "Error: Message too long\n");
-            free(buffer);
-            close(sock);
-            sleep(reconnect_delay);
-            continue;
-        }
-
-        if (verbose) {
-            printf("Sending: %s\n", buffer);
-        }
-
+        } 
         /* Send request */
         uint32_t msg_len_net = htonl(len);
         ssize_t send_result;
@@ -483,11 +475,14 @@ int listen_alerts(int argc, char *argv[], int verbose, int execute) {
 
         free(buffer);
 
-        /* Read responses */
+         /* Read responses */
         int messages_received = 0;
         int connection_ok = 1;
         struct timeval start_time;
         gettimeofday(&start_time, NULL);
+
+        // FIX: Флаг для отслеживания получения сообщений для текущего ключа
+        int received_any_message = 0;
 
         while (connection_ok) {
             struct timeval current_time;
@@ -570,24 +565,40 @@ int listen_alerts(int argc, char *argv[], int verbose, int execute) {
 
             parse_response(resp_buffer, current_pubkey_hash, verbose, execute, &config);
 
-            if (strcmp(mode, "last") == 0 && strncmp(resp_buffer, "ALERT|", 6) == 0) {
-                messages_received++;
-                if (verbose) {
-                    printf("Debug: Processed ALERT message %d of %d\n", messages_received, count);
-                }
-                if (messages_received >= count) {
-                    free(resp_buffer);
-                    break;
-                }
+         if (strcmp(mode, "last") == 0 && strncmp(resp_buffer, "ALERT|", 6) == 0) {
+            messages_received++;
+            received_any_message = 1;
+            if (verbose) {
+                printf("Debug: Processed ALERT message %d\n", messages_received);
             }
+            // Завершаем после получения count сообщений — даже если pubkey_hash_b64 не задан
+            if (messages_received >= count) {
+                free(resp_buffer);
+                connection_ok = 0;
+                break;
+            }
+        } 
             free(resp_buffer);
         }
 
         close(sock);
+
+        // FIX: Для режима last без ключа, если не получили сообщений для текущего ключа - выводим отладочную info
+        if (strcmp(mode, "last") == 0 && !pubkey_hash_b64 && verbose && !received_any_message) {
+            printf("Debug: No messages for key %s\n", current_pubkey_hash ? current_pubkey_hash : "NULL");
+        }
     }
 
     if (key_hashes) {
         free_key_hashes(key_hashes, key_count);
+    }
+
+    // FIX: Для режима last без ключа завершаем работу после обработки всех ключей
+    if (strcmp(mode, "last") == 0 && !pubkey_hash_b64) {
+        if (verbose) {
+            printf("Debug: Processed all keys, exiting\n");
+        }
+        return 0;
     }
 
     if (strcmp(mode, "last") == 0 || strcmp(mode, "single") == 0) {
@@ -600,4 +611,4 @@ int listen_alerts(int argc, char *argv[], int verbose, int execute) {
                      (reconnect_delay + reconnect_increment) : max_reconnect_delay;
 
     return 0;
-}
+}    
