@@ -268,7 +268,7 @@ static void execute_pending_alert(PendingAlert *pa, int verbose, Config *config,
                  * Verify that it's a boundary match: either the key ends exactly 
                  * or it is followed by a space (arguments).
                  */
-                if (plaintext[key_len] == '\0' || plaintext[key_len] == ' ') {
+                if (plaintext[key_len] == '\0' || isspace((unsigned char)plaintext[key_len])) {
                     const char *dynamic_part = plaintext + key_len;
                     /* Skip any additional spaces between the key and arguments */
                     while (*dynamic_part == ' ') dynamic_part++;
