@@ -28,6 +28,47 @@ TOKEN=$(curl -k -s -X POST https://127.0.0.1:8000/api/login \
 
 The token is valid for 3 years by default.
 
+#### Token Rotation: 401 "Invalid token" after redeploy
+
+Токен подписывается HMAC (HS256) секретом `secret_key`. Порядок поиска секрета:
+1. переменная окружения контейнера `SECRET_KEY` (если задана - всегда выигрывает);
+2. `/etc/gorgona/auth.json`, поле `"secret_key"` (генерируется автоматически при первом запуске).
+
+При пересборке контейнера без volume с `/etc/gorgona` или при смене `SECRET_KEY`
+секрет меняется - и ВСЕ ранее выданные токены становятся невалидными (401),
+даже если их `exp` еще далеко. Это не баг exp - нужен новый токен.
+
+Способ 1 (штатный): логин паролем, см. выше.
+
+Способ 2 (без пароля, изнутри контейнера - подписать токен текущим секретом):
+
+```bash
+# на хосте со Stheno; gorgona_stheno - имя контейнера
+docker exec gorgona_stheno python3 -c "
+import jwt, json, datetime
+sec = json.load(open('/etc/gorgona/auth.json'))['secret_key']
+exp = int(datetime.datetime(2030,1,1).timestamp())
+print(jwt.encode({'sub':'admin','exp':exp}, sec, algorithm='HS256'))
+"
+```
+
+Проверить новый токен сразу:
+
+```bash
+curl -k -s -X POST https://192.168.1.200:8000/api/webhook/send \
+  -H "Authorization: Bearer $NEW_TOKEN" -H "Content-Type: application/json" \
+  -d '{"hash":"<TEST_HASH>=","text":"token check","unlock_at":'$(date -u +%s)',"expire_at":'$(date -u -d "+1 hour" +%s)'}'
+# {"status":"ok",...} - токен принят
+```
+
+Не забыть обновить Bearer-токен у всех потребителей, например CrowdSec-уведомления
+на OPNsense: `/usr/local/etc/crowdsec/notifications/gorgona.yaml`, затем
+`configctl crowdsec restart`. Симптом протухания - в `crowdsec.log` строки
+`HTTP server returned non 200 status code: 401`.
+
+Чтобы секрет НЕ менялся при пересборках: монтируйте volume на `/etc/gorgona`
+или задавайте фиксированный `SECRET_KEY` в окружении контейнера.
+
 #### Sending Messages
 
 To send a message, use the `/api/webhook/send` endpoint.
