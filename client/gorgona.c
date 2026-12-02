@@ -238,7 +238,7 @@ void print_help(const char *program_name)
     printf("  %s/etc/gorgona/gorgona.conf%s\n", H_CYN, H_RST);
 
     printf("\n    %s[server]%s\n", H_MAG, H_RST);
-    help_kv("ip",        "64.188.70.158",      "(example)");
+    help_kv("ip",        "46.138.247.148",     "(example)");
     help_kv("port",      "7777",               "(example)");
     help_kv("sync_psk",  "<shared secret>",    "# optional, enables layer-2 mesh");
     help_kv("data_dir",  "/var/lib/gorgona",   NULL);

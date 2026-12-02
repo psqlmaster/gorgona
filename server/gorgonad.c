@@ -283,7 +283,7 @@ void print_server_help(const char *program_name)
     /* ── example ────────────────────────────────────────────────── */
     help_title("EXAMPLE", W);
     help_ex(program_name, "--verbose");
-    printf("    %s$%s cmd=\"status BQQCyN8zo4La2lRSIQ2jLp5imEa0JzdXp2PKogP3\"; echo \"$cmd\" | %snc%s 64.188.70.158 7777\n", H_GRN, H_RST, H_WHT, H_RST);
+    printf("    %s$%s cmd=\"status BQQCyN8zo4La2lRSIQ2jLp5imEa0JzdXp2PKogP3\"; echo \"$cmd\" | %snc%s 46.138.247.148 7777\n", H_GRN, H_RST, H_WHT, H_RST);
 
     printf("\n");
 }
