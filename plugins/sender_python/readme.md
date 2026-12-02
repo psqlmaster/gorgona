@@ -71,7 +71,7 @@ To use the sender in your own project, simply import the `GorgonaSender` class:
 from gorgona_sender import GorgonaSender
 import time
 
-sender = GorgonaSender("64.188.70.158", 7777, "YOUR_PSK")
+sender = GorgonaSender("46.138.247.148", 7777, "YOUR_PSK")
 
 # Simple send
 sender.send_alert(

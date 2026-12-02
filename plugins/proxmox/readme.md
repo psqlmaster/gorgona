@@ -2,7 +2,7 @@
 
 A lightweight bridge that receives Webhook notifications from **Proxmox VE (8.2+)** and forwards them to the **Gorgona P2P Mesh Network**.
 
-[![_](gorgona_stheno.png)](../../readme.md#quick-start-gorgona-stheno)
+![_](gorgona_stheno.png)
 
 #### Features
 * **Multi-line Support:** Preserves the formatting of Proxmox backup logs.
@@ -30,7 +30,7 @@ apt update && apt install python3-flask -y
 apt install -y libssl-dev git gcc make && \
 cd && git clone --depth 1 https://github.com/psqlmaster/gorgona.git && \
 cd gorgona && make clean && make && mkdir -p /etc/gorgona /var/lib/gorgona && \
-printf "[server]\nip = 64.188.70.158\nport = 7777\nsync_psk = BQQCyN8zo4La2lRSIQ2jLp5imEa0JzdXp2PKogP3\n" | tee /etc/gorgona/gorgona.conf >/dev/null && \
+printf "[server]\nip = 46.138.247.148\nport = 7777\nsync_psk = BQQCyN8zo4La2lRSIQ2jLp5imEa0JzdXp2PKogP3\n" | tee /etc/gorgona/gorgona.conf >/dev/null && \
 mv RWTPQzuhzBw=.pub RWTPQzuhzBw=.key /etc/gorgona/ && cp ./gorgona /usr/bin && mkdir -p /var/lib/gorgona && \
 gorgona listen last 4 RWTPQzuhzBw=
 ```
@@ -112,4 +112,3 @@ journalctl -u gorgona-bridge -f
 **Common issues:**
 * **Status 400:** Check if the "Body" JSON in Proxmox UI is valid.
 * **Status 500:** Check if the `GORGONA_BIN` path and `PUBLIC_KEY` in `bridge.py` are correct.
-
