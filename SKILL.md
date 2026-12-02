@@ -86,7 +86,7 @@ Generates an RSA key pair in `/etc/gorgona/`.
 
 ```ini
 [server]
-  ip            = 64.188.70.158
+  ip            = 46.138.247.148
   port          = 7777
   sync_psk      = <shared secret>   # optional, enables layer-2 mesh
   data_dir      = /var/lib/gorgona

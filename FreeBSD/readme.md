@@ -209,7 +209,7 @@ Configure the client to restrict command execution only to authorized public key
 ```ini
 [server]
 port = 7777
-ip = 64.188.70.158
+ip = 46.138.247.148
 sync_psk = BQQCyN8zo4La2lRSIQ2jLp5imEa0JzdXp2PKogP3
 
 # Paths (defaults shown below)

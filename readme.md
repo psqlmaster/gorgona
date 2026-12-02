@@ -185,7 +185,7 @@ curl -fsSL https://raw.githubusercontent.com/psqlmaster/gorgona/master/gorgona_s
 sudo apt update && sudo apt install -y libssl-dev git gcc make && \
 git clone --depth 1 https://github.com/psqlmaster/gorgona.git && \
 cd gorgona && make clean && make && sudo mkdir -p /etc/gorgona /var/lib/gorgona && \
-printf "[server]\nip = 64.188.70.158\nport = 7777\nsync_psk = BQQCyN8zo4La2lRSIQ2jLp5imEa0JzdXp2PKogP3\n" | sudo tee /etc/gorgona/gorgona.conf >/dev/null && \
+printf "[server]\nip = 46.138.247.148\nport = 7777\nsync_psk = BQQCyN8zo4La2lRSIQ2jLp5imEa0JzdXp2PKogP3\n" | sudo tee /etc/gorgona/gorgona.conf >/dev/null && \
 sudo mv RWTPQzuhzBw=.pub RWTPQzuhzBw=.key /etc/gorgona/ && sudo cp ./gorgona /usr/bin && sudo mkdir -p /var/lib/gorgona && \
 sudo gorgona listen last 4 RWTPQzuhzBw=
 ```
@@ -262,7 +262,7 @@ log_file = /var/log/gorgona/gorgonad.log               # Optional; if log_file i
 # support (systemctl reload gorgonad)
 sync_psk = BQQCyN8zo4La2lRSIQ2jLp5imEa0JzdXp2PKogP3    # P2P cluster authentication key
 sync_interval = 60                                     # Mesh maintenance frequency (sec) (systemctl reload gorgonad)
-peer = 64.188.70.158:7777                              # Remote peer address(seed) to sync with
+peer = 46.138.247.148:7777                              # Remote peer address(seed) to sync with
 #peer = node-beta.gorgona.local:7777                   # Remote peer (FQDN/DNS format)
 ```
 
@@ -270,7 +270,7 @@ peer = 64.188.70.158:7777                              # Remote peer address(see
 Controls the `gorgona` client and Remote Command Execution (RCE) mappings.
 ```ini
 [server]
-ip = 64.188.70.158 
+ip = 46.138.247.148 
 port = 7777
 sync_psk = BQQCyN8zo4La2lRSIQ2jLp5imEa0JzdXp2PKogP3    # P2P cluster authentication key (optionally)
 
@@ -565,35 +565,10 @@ Commands available:
 ```
 - Get cluster status
 ```bash
-cmd="status BQQCyN8zo4La2lRSIQ2jLp5imEa0JzdXp2PKogP3"; echo "$cmd" | nc 64.188.70.158 7777; echo "$cmd" | nc 46.138.247.148 7777
+cmd="status BQQCyN8zo4La2lRSIQ2jLp5imEa0JzdXp2PKogP3"; echo "$cmd" | nc 46.138.247.148 7777
 ```
 **Output:**
 ```ini
---- Gorgona Node [64.188.70.158 7777] Detailed Status ---
-Version: 3.5.7
-Uptime: 0d 0h 1m
-Connections:
-  - Active Clients: 1 / 100
-  - Authenticated Peers: 3 / 1 (connected)
-Storage Metrics:
-  - DB Storage Mode: Persistent (Disk)
-  - Unique Recipients (Keys): 4
-  - Active Alerts (Live): 3202
-  - Cluster Pulse (MaxID): 167001095340032
-  - Database Size: 2.45 MB
-  - Disk Waste (Awaiting Vacuum): 1
-  - Vacuum Threshold: 50%
-  - Vacuum CHeck Interval: 300 sec
-  - History Starts From:  [2026-04-05 12:51:59 UTC]
-  - Last Data Ingest:     [2026-04-17 21:29:11 UTC]
-Operational Configuration:
-  - Max Alerts per Key: 1000
-  - Max Message Size: 2 MB
-  - Logging Level: info
---- L2 Cluster Topology (Known nodes: 2) ---
-  [46.138.247.148 :7777 ] Score: 0.56 | RTT:  183.0 ms | Spd: 9724.7 KB/s | SEED [UP]
-  [192.168.1.10   :7777 ] Score: 0.00 | RTT:    0.0 ms | Spd:    0.0 KB/s | PEX  [DEAD]
------------------------------------------------------
 --- Gorgona Node [46.138.247.148 7777] Detailed Status ---
 Version: 3.5.7
 Uptime: 0d 0h 1m
@@ -615,8 +590,7 @@ Operational Configuration:
   - Max Alerts per Key: 1000
   - Max Message Size: 2 MB
   - Logging Level: info
---- L2 Cluster Topology (Known nodes: 3) ---
-  [64.188.70.158  :7777 ] Score: 0.58 | RTT:  189.0 ms | Spd: 10392.2 KB/s | SEED [UP]
+--- L2 Cluster Topology (Known nodes: 2) ---
   [46.138.247.148 :7777 ] Score: 0.32 | RTT:   46.0 ms | Spd:    0.0 KB/s | CACHE [UP]
   [192.168.1.10   :7777 ] Score: 0.32 | RTT:   45.0 ms | Spd:    0.0 KB/s | PEX  [UP]
 ```
@@ -717,7 +691,7 @@ chmod +x /usr/local/bin/gorgona_sysadmin.sh
 - Edit /etc/gorgona/gorgona.conf:
 ```ini
 [server]
-ip = 64.188.70.158
+ip = 46.138.247.148
 port = 7777
 
 [exec_commands]
@@ -1025,7 +999,7 @@ bash server/gen_server_certs.sh
 
 Access to metrics is protected by HTTP Basic Auth. Use `gorgona` as the username and your `sync_psk` as the password:
 ```bash
-curl -k -u gorgona:BQQCyN8zo4La2lRSIQ2jLp5imEa0JzdXp2PKogP3 https://64.188.70.158:7777/metrics
+curl -k -u gorgona:BQQCyN8zo4La2lRSIQ2jLp5imEa0JzdXp2PKogP3 https://46.138.247.148:7777/metrics
 ```
 
 ##### Grafana Dashboard
@@ -1125,7 +1099,7 @@ gorgona -e listen new RWTPQzuhzBw=
  
  sudo tee /etc/gorgona/gorgona.conf  /dev/null << 'EOF'
  [server]
- ip = 64.188.70.158 
+ ip = 46.138.247.148 
  port = 7777
  [exec_commands]
  mkdir testdir = /tmp/mkdir.sh
@@ -1180,9 +1154,9 @@ gorgona send "$(date -u -d '+10 seconds' '+%Y-%m-%d %H:%M:%S')" "$(date -u -d '+
 ```
 - Server Status via Telnet
 ```bash
-❯ telnet 64.188.70.158 7777
-Trying 64.188.70.158...
-Connected to 64.188.70.158.
+❯ telnet 46.138.247.148 7777
+Trying 46.138.247.148...
+Connected to 46.138.247.148.
 Escape character is '^]'.
 info
 Gorgona Node | Uptime: 0d 1h 29m

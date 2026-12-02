@@ -2,7 +2,7 @@ import time
 from gorgona_sender import GorgonaSender
 
 # Configuration
-NODE_HOST = "64.188.70.158"
+NODE_HOST = "46.138.247.148"
 NODE_PORT = 7777
 SYNC_PSK = "BQQCyN8zo4La2lRSIQ2jLp5imEa0JzdXp2PKogP3"
 PRIVATE_KEY = """-----BEGIN PRIVATE KEY-----
