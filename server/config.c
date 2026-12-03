@@ -72,12 +72,17 @@ void read_config(const char *config_path, int *port, int *max_alerts, int *max_c
             continue;
         }
 
-        char *key = strtok(start, " =\t\r\n");
-        char *value = strtok(NULL, " =\t\r\n");
-        if (!key || !value) continue;
+        /* Split on the first '=' only, so values may contain '=' themselves
+         * (base64 PSK padding) without being truncated */
+        char *eq = strchr(start, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        char *key = start;
+        char *value = eq + 1;
 
         trim_string(key);
         trim_string(value);
+        if (*key == '\0' || *value == '\0') continue;
 
         if (current_section == SECTION_SERVER) {
             if (strcmp(key, "port") == 0) *port = atoi(value);
