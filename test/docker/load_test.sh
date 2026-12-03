@@ -29,7 +29,9 @@ sender() { # sender NODE IDX
     for J in $(seq "$3"); do
         UNLOCK=$(date -u '+%Y-%m-%d %H:%M:%S')
         EXPIRE=$(date -u -d '+1 day' '+%Y-%m-%d %H:%M:%S')
-        $COMPOSE exec -T "$1" gorgona send "$UNLOCK" "$EXPIRE" "load-$1-$2-$J" "$KEY.pub" >/dev/null || return 1
+        local OUT
+        OUT=$($COMPOSE exec -T "$1" gorgona send "$UNLOCK" "$EXPIRE" "load-$1-$2-$J" "$KEY.pub" 2>&1) || { echo "SEND-FAIL $1: $OUT"; return 1; }
+        echo "$OUT" | grep -q "added successfully" || { echo "REJECT $1: $OUT"; return 1; }
     done
 }
 
