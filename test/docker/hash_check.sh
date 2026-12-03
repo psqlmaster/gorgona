@@ -15,7 +15,7 @@ echo "checking key: $KEY (last $COUNT alerts)"
 TMP=$(mktemp -d); trap 'rm -rf $TMP' EXIT
 for n in $NODES; do
     $COMPOSE exec -T "$n" sh -c "timeout 15 gorgona -v listen last $COUNT '$KEY'" 2>&1 \
-        | awk '/Alert ID:/{id=$NF} /Hash in the chain:/{print id, $NF}' | sort -n > "$TMP/$n"
+        | awk '/^Alert ID: [0-9]+[[:space:]]*$/{id=$3} /^Hash in the chain: [0-9]+[[:space:]]*$/{print id, $3}' | sort -k1,1n -u > "$TMP/$n"
 done
 
 REF="$TMP/node-a"
