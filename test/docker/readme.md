@@ -130,6 +130,19 @@ every alert ID must carry the same "Hash in the chain" everywhere.
 ./test/docker/hash_check.sh [KEY] [COUNT]   # default: newest key on node-a, last 20
 ```
 
+## Load test
+
+`load_test.sh` pushes PAR alerts x COUNT senders from every node on one fresh
+key, times the ingest, measures how fast a marker alert crosses the mesh and
+then requires identical hash chains on all five nodes.
+
+```bash
+./test/docker/load_test.sh [PAR] [COUNT]   # defaults: 4 senders x 25 alerts per node
+```
+
+Run it on every significant server commit (chain, replication, storage,
+concurrency), not only the quick delivery check.
+
 ## Split-brain (simulation of github discussion #15)
 
 `partition_test.sh` isolates node-c from the docker network (the scripted
