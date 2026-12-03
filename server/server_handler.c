@@ -729,6 +729,7 @@ void run_server(int server_fd) {
                             continue;
                         }
                         sub->in_pos = 0;
+                        sub->in_cap = 1024;
                     }
 
                     char peek_byte;
@@ -806,6 +807,26 @@ void run_server(int server_fd) {
                         }
 
                         /* 4. PROCESS GORGONA PAYLOAD (L1 DATA) */
+                        /* Text lines have no length prefix, grow the buffer on demand */
+                        if (sub->in_pos >= sub->in_cap) {
+                            if (sub->in_pos >= max_message_size) {
+                                log_event("WARN", sd, sub->ip_address, sub->port, "Text command buffer limit exceeded");
+                                enqueue_text_only(i, "Error: Command too long\n", 25);
+                                sub->close_after_send = true;
+                                continue;
+                            }
+                            size_t new_cap = (sub->in_cap > 0) ? sub->in_cap * 2 : 1024;
+                            if (new_cap > max_message_size) new_cap = max_message_size;
+                            char *grown = realloc(sub->in_buffer, new_cap);
+                            if (!grown) {
+                                log_event("ERROR", sd, sub->ip_address, sub->port,
+                                          "CRITICAL: Memory allocation failed growing text buffer");
+                                cleanup_subscriber(i);
+                                continue;
+                            }
+                            sub->in_buffer = grown;
+                            sub->in_cap = new_cap;
+                        }
                         sub->in_buffer[sub->in_pos++] = byte;
                         unsigned char protocol_first_byte = (unsigned char)sub->in_buffer[0];
                         /* --- BINARY MODE DETECTION --- */
@@ -873,6 +894,7 @@ void run_server(int server_fd) {
                                 if (new_binary_buf) {
                                     free(sub->in_buffer);
                                     sub->in_buffer = new_binary_buf;
+                                    sub->in_cap = (size_t)sub->expected_msg_len + 1;
                                     sub->in_pos = 0;
                                     sub->read_state = READ_MSG;
                                 } else {
