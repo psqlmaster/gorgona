@@ -11,7 +11,7 @@ services:
     build:
       context: ../..
       dockerfile: test/docker/Dockerfile
-      args: { SERVER_VER: ${SERVER_VER:-0.0.0} }
+      args: { SERVER_VER: "${SERVER_VER:-0.0.0}" }
     hostname: node-a
     command: ["gorgonad", "-v"]
     volumes:
@@ -23,7 +23,7 @@ services:
     build:
       context: ../..
       dockerfile: test/docker/Dockerfile
-      args: { SERVER_VER: ${SERVER_VER:-0.0.0} }
+      args: { SERVER_VER: "${SERVER_VER:-0.0.0}" }
     hostname: node-b
     command: ["gorgonad", "-v"]
     volumes:
@@ -35,7 +35,7 @@ services:
     build:
       context: ../..
       dockerfile: test/docker/Dockerfile
-      args: { SERVER_VER: ${SERVER_VER:-0.0.0} }
+      args: { SERVER_VER: "${SERVER_VER:-0.0.0}" }
     hostname: node-c
     command: ["gorgonad", "-v"]
     volumes:
@@ -47,7 +47,7 @@ services:
     build:
       context: ../..
       dockerfile: test/docker/Dockerfile
-      args: { SERVER_VER: ${SERVER_VER:-0.0.0} }
+      args: { SERVER_VER: "${SERVER_VER:-0.0.0}" }
     hostname: node-d
     command: ["gorgonad", "-v"]
     volumes:
@@ -59,7 +59,7 @@ services:
     build:
       context: ../..
       dockerfile: test/docker/Dockerfile
-      args: { SERVER_VER: ${SERVER_VER:-0.0.0} }
+      args: { SERVER_VER: "${SERVER_VER:-0.0.0}" }
     hostname: node-e
     command: ["gorgonad", "-v"]
     volumes:
