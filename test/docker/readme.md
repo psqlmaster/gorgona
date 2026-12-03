@@ -42,12 +42,16 @@ testing.
 The build context is the repository root, so sync the sources and run compose
 there:
 
+The build host has no git checkout, so the version tag is passed in from the
+local repo via SERVER_VER (otherwise the image reports 0.0.0):
+
 ```bash
+VER=$(git describe --tags --match "gorgonad-v*" --abbrev=0 | sed 's/gorgonad-v//')
 rsync -az --delete --exclude '.git' --exclude '*.o' --exclude 'gorgona' \
     --exclude 'gorgonad' --exclude 'docs' --exclude 'plugins' \
     ./ root@192.168.1.170:/root/gorgona-testbed/
 ssh root@192.168.1.170 \
-    'cd /root/gorgona-testbed && docker compose -f test/docker/docker-compose.yml up -d --build'
+    "cd /root/gorgona-testbed && SERVER_VER=$VER docker compose -f test/docker/docker-compose.yml up -d --build"
 ```
 
 Then probe the mesh from any machine:

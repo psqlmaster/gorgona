@@ -9,7 +9,9 @@ COPY Makefile ./
 COPY common/ ./common/
 COPY server/ ./server/
 COPY client/ ./client/
-RUN make > /dev/null
+# Build hosts have no .git, so the version tag must be passed in explicitly
+ARG SERVER_VER=0.0.0
+RUN make SERVER_VER=${SERVER_VER} > /dev/null
 
 FROM debian:bookworm-slim
 RUN apt-get update -qq \
