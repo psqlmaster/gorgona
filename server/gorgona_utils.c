@@ -14,6 +14,7 @@
 #include "admin_mesh.h"
 #include "common.h"
 #include "commands.h"
+#include "metrics.h"
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -337,7 +338,7 @@ void remove_oldest_alert(Recipient *rec) {
  * 
  * @return insertion index on success, negative values on error.
  */
-int add_alert(const unsigned char *pubkey_hash, time_t unlock_at, time_t expire_at,
+static int add_alert_impl(const unsigned char *pubkey_hash, time_t unlock_at, time_t expire_at,
               char *base64_text, char *base64_encrypted_key, char *base64_iv, char *base64_tag,
               int client_fd, uint64_t forced_id, time_t forced_create_at, int is_active,
               uint64_t remote_prev_hash, uint64_t remote_curr_hash) {
@@ -502,6 +503,23 @@ int add_alert(const unsigned char *pubkey_hash, time_t unlock_at, time_t expire_
     if (ph_b64) free(ph_b64);
 
     return insert_pos;
+}
+
+/* Public entry point: times the insertion and tracks ingest outcomes */
+int add_alert(const unsigned char *pubkey_hash, time_t unlock_at, time_t expire_at,
+              char *base64_text, char *base64_encrypted_key, char *base64_iv, char *base64_tag,
+              int client_fd, uint64_t forced_id, time_t forced_create_at, int is_active,
+              uint64_t remote_prev_hash, uint64_t remote_curr_hash) {
+    uint64_t t0 = metrics_now_us();
+    int res = add_alert_impl(pubkey_hash, unlock_at, expire_at, base64_text,
+                             base64_encrypted_key, base64_iv, base64_tag,
+                             client_fd, forced_id, forced_create_at, is_active,
+                             remote_prev_hash, remote_curr_hash);
+    metrics_record(&m_add_alert_count, &m_add_alert_us_total, &m_add_alert_us_max, metrics_now_us() - t0);
+    if (res >= 0) m_alerts_ingested++;
+    else if (res == -4) m_alerts_duplicate++;
+    else m_alerts_rejected++;
+    return res;
 }
 
 void notify_subscribers(const unsigned char *pubkey_hash, Alert *new_alert) {
