@@ -595,7 +595,9 @@ void run_server(int server_fd) {
         timeout.tv_sec = (seconds_to_next_sync > 5) ? 5 : seconds_to_next_sync;
         timeout.tv_usec = 0;
         /* Attempt to connect to peers (non-blocking) */
+        uint64_t t_peers = metrics_now_us();
         try_connect_peers();
+        metrics_record(NULL, &m_connect_peers_us_total, &m_connect_peers_us_max, metrics_now_us() - t_peers);
         /* Waiting for activity on the sockets or for a timeout */
         activity = select(max_sd + 1, &readfds, &writefds, NULL, &timeout);  
         if (activity < 0) {
@@ -611,7 +613,9 @@ void run_server(int server_fd) {
         /* Checking the timeout and service */
 //        now = time(NULL);
         if ((logical_now - last_maintenance) >= sync_interval) {
+            uint64_t t_maint = metrics_now_us();
             run_global_maintenance();
+            metrics_record(NULL, &m_maint_us_total, &m_maint_us_max, metrics_now_us() - t_maint);
             last_maintenance = logical_now;
         }
 
@@ -621,7 +625,9 @@ void run_server(int server_fd) {
 
         if ((logical_now - last_vacuum_check) >= vacuum_check_interval) {
             if (use_disk_db && recipients && recipient_count > 0) {
+                uint64_t t_vac = metrics_now_us();
                 alert_db_background_vacuum();
+                metrics_record(NULL, &m_vacuum_us_total, &m_vacuum_us_max, metrics_now_us() - t_vac);
             }
             last_vacuum_check = logical_now; // Сбрасываем таймер независимо от того, был ли запущен вакуум
         }
@@ -1235,7 +1241,9 @@ void run_server(int server_fd) {
                         sub->in_pos += valread;
                         if (sub->in_pos == sub->expected_msg_len) {
                             sub->in_buffer[sub->expected_msg_len] = '\0';
+                            uint64_t t_cmd = metrics_now_us();
                             handle_command(i, sub->in_buffer);
+                            metrics_record(&m_cmd_count, &m_cmd_us_total, &m_cmd_us_max, metrics_now_us() - t_cmd);
                             
                             /* Cleanup and return to length-waiting state */
                             free(sub->in_buffer);
