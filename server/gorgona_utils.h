@@ -80,6 +80,7 @@ typedef struct {
     uint32_t expected_msg_len;
     char *in_buffer;
     size_t in_pos;
+    size_t in_cap;          /* allocated size of in_buffer */
     bool close_after_send;
     struct MeshNode *node_ptr;
 } Subscriber;
