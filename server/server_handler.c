@@ -29,6 +29,8 @@
 #include <signal.h>
 
 extern volatile sig_atomic_t reload_cfg_requested;
+extern volatile sig_atomic_t shutdown_requested;
+void perform_graceful_shutdown(void);
 extern int verbose;
 extern FILE *log_file;
 extern int max_clients;
