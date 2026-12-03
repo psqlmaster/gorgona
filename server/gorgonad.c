@@ -26,6 +26,9 @@
 /* Global flag for configuration reload */
 volatile sig_atomic_t reload_cfg_requested = 0;
 
+/* Global flag for graceful shutdown, set only from the signal handler */
+volatile sig_atomic_t shutdown_requested = 0;
+
 /* Global server state */
 int client_sockets[MAX_CLIENTS];
 Subscriber subscribers[MAX_CLIENTS];
@@ -37,11 +40,10 @@ int vacuum_threshold = DEFAULT_VACUUM_THRESHOLD;
 int vacuum_check_interval = DEFAULT_VACUUM_CHECK_INTERVAL;
 
 /**
- * Shutdown handler for graceful exit.
- * Saves mesh state, closes databases and all active sockets.
+ * Graceful shutdown work, executed from the main loop context (never from
+ * a signal handler: it logs, allocates and touches FILE objects).
  */
-void shutdown_handler(int sig) {
-    log_event("INFO", -1, NULL, 0, "Received signal %d, shutting down gracefully", sig);
+void perform_graceful_shutdown(void) {
     /* Layer 2: Save discovered peers to cache */
     mesh_save_peers_cache();
     /* Layer 1: ПРИНУДИТЕЛЬНО сохраняем актуальное состояние всех баз из RAM на диск */
@@ -66,7 +68,15 @@ void shutdown_handler(int sig) {
         fclose(log_file);
         log_file = NULL;
     }
-    exit(0);
+    _exit(0);
+}
+
+/**
+ * SIGINT/SIGTERM handler: async-signal-safe, only raises the flag.
+ */
+void shutdown_handler(int sig) {
+    (void)sig;
+    shutdown_requested = 1;
 }
 
 /**
@@ -328,9 +338,10 @@ int main(int argc, char *argv[]) {
     sigemptyset(&sa_hup.sa_mask);
     sigaction(SIGHUP, &sa_hup, NULL);
 
-    /* SIGINT / SIGTERM — graceful shutdown */
+    /* SIGINT / SIGTERM — graceful shutdown; no SA_RESTART so select()
+     * returns EINTR and the loop notices shutdown_requested promptly */
     sa_term.sa_handler = shutdown_handler;
-    sa_term.sa_flags = SA_RESTART;
+    sa_term.sa_flags = 0;
     sigemptyset(&sa_term.sa_mask);
     sigaction(SIGINT, &sa_term, NULL);
     sigaction(SIGTERM, &sa_term, NULL);
