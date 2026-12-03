@@ -798,7 +798,9 @@ void run_server(int server_fd) {
                         }
 
                         /* 3. DETECTION OF PLAIN HTTP (GET ) */
-                        if (byte == 'G') {
+                        /* Only the first byte of a line may start an HTTP request;
+                         * 'G' inside a command or PSK is regular payload */
+                        if (sub->in_pos == 0 && byte == 'G') {
                             /* If Prometheus/User comes via plain HTTP, send 403 and close */
                             const char *reject = "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\n\r\nPlease use HTTPS (Port 7777).\r\n";
                             send(sd, reject, strlen(reject), 0);
@@ -1210,16 +1212,6 @@ void run_server(int server_fd) {
                                 sub->close_after_send = true;
                                 sub->in_pos = 0;
                             }
-                        }
-                        /* 3. INVALID PROTOCOL (e.g., non-zero binary garbage) */
-                        else {
-                            log_event("WARN", sd, sub->ip_address, sub->port, "Protocol mismatch (byte 0x%02X). Closing.", first_byte);
-                            close(sd);
-                            client_sockets[i] = 0;
-                            if (sub->in_buffer) free(sub->in_buffer);
-                            sub->in_buffer = NULL;
-                            sub->in_pos = 0;
-                            continue;
                         }
                     } else if (valread == 0) {
                         /* Connection closed by client while idle */
