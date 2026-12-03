@@ -348,9 +348,23 @@ static int add_alert_impl(const unsigned char *pubkey_hash, time_t unlock_at, ti
     if (!rec) rec = add_recipient(pubkey_hash);
     if (!rec) return -3;
 
-    /* 2. Logical Time Derivation */
+    /* 2. Logical Time Derivation
+     * Используем логическое время кластера (из max_id), но с защитой от "застывания".
+     * Если лаг больше 120 секунд — переключаемся на системное время, чтобы не блокировать
+     * обработку свежих алертов из-за устаревшего cluster_now.
+     */
     uint64_t current_max = get_max_alert_id();
-    time_t cluster_now = (current_max > 0) ? snowflake_to_timestamp(current_max) : time(NULL);
+    time_t wall_clock = time(NULL);
+    time_t cluster_now = wall_clock;  /* По умолчанию используем системное время */
+    if (current_max > 0) {
+        time_t logical_time = snowflake_to_timestamp(current_max);
+        time_t lag = wall_clock - logical_time;
+        /* Если лаг разумный (< 120 сек) — доверяем логическому времени */
+        if (lag >= 0 && lag < 120) {
+            cluster_now = logical_time;
+        }
+        /* Иначе остаёмся на wall_clock (защита от "застывшего" max_id) */
+    }
 
     /* Enforce TTL Policy */
     time_t local_ttl_limit = cluster_now + max_alert_ttl;
@@ -395,13 +409,9 @@ static int add_alert_impl(const unsigned char *pubkey_hash, time_t unlock_at, ti
         }
     }
 
-    /* 3. DETERMINISTIC HOUSEKEEPING
-     * To improve hash consistency between nodes, we do not aggressively 
-     * evict alerts during replication (forced_id > 0). We rely on run_global_maintenance 
-     * to clean up old alerts periodically across all nodes using the same logical clock.
-     * This prevents race conditions where Node A evicts Alert X before Node B receives it.
-     */
-    clean_expired_alerts_logic(rec, cluster_now);
+    /* 3. DETERMINISTIC HOUSEKEEPING 
+     *  Note: This is critical to perform BEFORE insertion to maintain array integrity. */
+    /* clean_expired_alerts_logic(rec, cluster_now); */  /* Moved to run_global_maintenance() for cluster-wide consistency */
     if (forced_id == 0) {
         while (rec->count >= max_alerts && rec->count > 0) {
             remove_oldest_alert(rec);
