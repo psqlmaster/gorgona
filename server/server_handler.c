@@ -233,18 +233,14 @@ void process_out(int sub_index, int sd) {
         } else if (sent == 0) {
             /* Client closed connection while we were sending */
             log_event("INFO", sd, sub->ip_address, sub->port, "Connection closed by client during send");
-            close(sd);
-            client_sockets[sub_index] = 0;
-            free_out_queue(sub_index);
+            cleanup_subscriber(sub_index);
             break;
         } else {
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
                 break;  /* Socket buffer full, wait for next select */
             } else {
                 log_event("ERROR", sd, sub->ip_address, sub->port, "Send error: %s", strerror(errno));
-                close(sd);
-                client_sockets[sub_index] = 0;
-                free_out_queue(sub_index);
+                cleanup_subscriber(sub_index);
                 break;
             }
         }
@@ -258,16 +254,7 @@ void process_out(int sub_index, int sd) {
         if (verbose) {
             log_event("DEBUG", sd, sub->ip_address, sub->port, "Session finished");
         }
-        close(sd);
-        client_sockets[sub_index] = 0;
-        sub->sock = 0;
-        sub->mode = 0;
-        sub->pubkey_hash[0] = '\0';
-        free_out_queue(sub_index);
-        if (sub->in_buffer) free(sub->in_buffer);
-        sub->in_buffer = NULL;
-        sub->in_pos = 0;
-        sub->close_after_send = false;
+        cleanup_subscriber(sub_index);
     }
 }
 
@@ -445,6 +432,11 @@ void run_server(int server_fd) {
     }
 
     while (1) {
+        /* Graceful exit requested by SIGINT/SIGTERM, do the work here
+         * instead of the signal handler context */
+        if (shutdown_requested) {
+            perform_graceful_shutdown();
+        }
         /* RELOAD] */
         if (reload_cfg_requested) {
             reload_cfg_requested = 0;
