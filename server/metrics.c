@@ -9,14 +9,36 @@
 #include "gorgona_utils.h"
 #include "alert_chaining.h"
 #include "snowflake.h"
+#include "metrics.h"
 #include <openssl/ssl.h>
 #include <openssl/err.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#include <time.h>
 
 extern time_t server_start_time;
 extern char sync_psk[64];
+
+/* Event loop and processing latency counters */
+uint64_t m_cmd_count = 0, m_cmd_us_total = 0, m_cmd_us_max = 0;
+uint64_t m_add_alert_count = 0, m_add_alert_us_total = 0, m_add_alert_us_max = 0;
+uint64_t m_maint_us_total = 0, m_maint_us_max = 0;
+uint64_t m_vacuum_us_total = 0, m_vacuum_us_max = 0;
+uint64_t m_connect_peers_us_total = 0, m_connect_peers_us_max = 0;
+uint64_t m_alerts_ingested = 0, m_alerts_duplicate = 0, m_alerts_rejected = 0;
+
+uint64_t metrics_now_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
+}
+
+void metrics_record(uint64_t *count, uint64_t *total, uint64_t *maxv, uint64_t us) {
+    if (count) (*count)++;
+    *total += us;
+    if (us > *maxv) *maxv = us;
+}
 
 static SSL_CTX *metrics_ssl_ctx = NULL;
 
@@ -138,6 +160,40 @@ static int build_prometheus_payload(char *buf, size_t max_len) {
         }
         free(sorted_idx);
     }
+
+    /* Performance counters: handler latencies, ingest results, queue depth */
+    uint64_t oq_msgs = 0, oq_bytes = 0;
+    for (int j = 0; j < max_clients; j++) {
+        for (OutBuffer *b = subscribers[j].out_head; b; b = b->next) {
+            oq_msgs++;
+            oq_bytes += b->len;
+        }
+    }
+    pos += snprintf(buf + pos, max_len - pos,
+        "gorgona_cmd_count %" PRIu64 "\n"
+        "gorgona_cmd_microseconds_sum %" PRIu64 "\n"
+        "gorgona_cmd_microseconds_max %" PRIu64 "\n"
+        "gorgona_add_alert_count %" PRIu64 "\n"
+        "gorgona_add_alert_microseconds_sum %" PRIu64 "\n"
+        "gorgona_add_alert_microseconds_max %" PRIu64 "\n"
+        "gorgona_maintenance_microseconds_sum %" PRIu64 "\n"
+        "gorgona_maintenance_microseconds_max %" PRIu64 "\n"
+        "gorgona_vacuum_microseconds_sum %" PRIu64 "\n"
+        "gorgona_vacuum_microseconds_max %" PRIu64 "\n"
+        "gorgona_connect_peers_microseconds_sum %" PRIu64 "\n"
+        "gorgona_connect_peers_microseconds_max %" PRIu64 "\n"
+        "gorgona_alerts_ingested_total %" PRIu64 "\n"
+        "gorgona_alerts_duplicate_total %" PRIu64 "\n"
+        "gorgona_alerts_rejected_total %" PRIu64 "\n"
+        "gorgona_out_queue_messages %" PRIu64 "\n"
+        "gorgona_out_queue_bytes %" PRIu64 "\n",
+        m_cmd_count, m_cmd_us_total, m_cmd_us_max,
+        m_add_alert_count, m_add_alert_us_total, m_add_alert_us_max,
+        m_maint_us_total, m_maint_us_max,
+        m_vacuum_us_total, m_vacuum_us_max,
+        m_connect_peers_us_total, m_connect_peers_us_max,
+        m_alerts_ingested, m_alerts_duplicate, m_alerts_rejected,
+        oq_msgs, oq_bytes);
     return pos;
 }
 
