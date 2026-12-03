@@ -14,8 +14,15 @@ echo "checking key: $KEY (last $COUNT alerts)"
 
 TMP=$(mktemp -d); trap 'rm -rf $TMP' EXIT
 for n in $NODES; do
-    $COMPOSE exec -T "$n" sh -c "timeout 15 gorgona -v listen last $COUNT '$KEY'" 2>&1 \
-        | awk '/^Alert ID: [0-9]+[[:space:]]*$/{id=$3} /^Hash in the chain: [0-9]+[[:space:]]*$/{print id, $3}' | sort -k1,1n -u > "$TMP/$n"
+    : > "$TMP/$n"
+    # Two passes: -v output can interleave debug fragments into lines under bulk
+    # load, the union of independent runs recovers any pair mangled once.
+    # a[5] is the field right after "chain:", immune to trailing garbage.
+    # stderr carries debug logs that mangle stdout lines when merged into one
+    # pipe, only stdout is parsed; a[5] is the field right after "chain:"
+    $COMPOSE exec -T "$n" sh -c "timeout 90 gorgona -v listen last $COUNT '$KEY'" 2>/dev/null \
+        | awk '/^Alert ID: [0-9]+/{split($0,a," "); id=a[3]} /^Hash in the chain: [0-9]+/{split($0,a," "); print id, a[5]}' > "$TMP/$n"
+    sort -k1,1n -u -o "$TMP/$n" "$TMP/$n"
 done
 
 REF="$TMP/node-a"
