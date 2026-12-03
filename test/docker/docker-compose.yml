@@ -1,6 +1,11 @@
-# Three nodes that know each other only by name, never by address. Docker's
+# Five nodes that know each other only by name, never by address. Docker's
 # embedded DNS stands in for the Kubernetes headless service: every container
 # is reachable as its service name, and its address changes on recreation.
+#
+# Host ports 17771..17775 are mapped to the internal 7777 so the mesh can be
+# probed from outside. Port 7777 on the host itself stays free for the real
+# gorgonad service running there.
+name: gorgona-mesh-test
 services:
   node-a:
     build: { context: ../.., dockerfile: test/docker/Dockerfile }
@@ -9,6 +14,8 @@ services:
     volumes:
       - ./node-a.conf:/etc/gorgona/gorgonad.conf:ro
       - ./client.conf:/etc/gorgona/gorgona.conf:ro
+    ports:
+      - "17771:7777"
   node-b:
     build: { context: ../.., dockerfile: test/docker/Dockerfile }
     hostname: node-b
@@ -16,6 +23,8 @@ services:
     volumes:
       - ./node-b.conf:/etc/gorgona/gorgonad.conf:ro
       - ./client.conf:/etc/gorgona/gorgona.conf:ro
+    ports:
+      - "17772:7777"
   node-c:
     build: { context: ../.., dockerfile: test/docker/Dockerfile }
     hostname: node-c
@@ -23,3 +32,23 @@ services:
     volumes:
       - ./node-c.conf:/etc/gorgona/gorgonad.conf:ro
       - ./client.conf:/etc/gorgona/gorgona.conf:ro
+    ports:
+      - "17773:7777"
+  node-d:
+    build: { context: ../.., dockerfile: test/docker/Dockerfile }
+    hostname: node-d
+    command: ["gorgonad", "-v"]
+    volumes:
+      - ./node-d.conf:/etc/gorgona/gorgonad.conf:ro
+      - ./client.conf:/etc/gorgona/gorgona.conf:ro
+    ports:
+      - "17774:7777"
+  node-e:
+    build: { context: ../.., dockerfile: test/docker/Dockerfile }
+    hostname: node-e
+    command: ["gorgonad", "-v"]
+    volumes:
+      - ./node-e.conf:/etc/gorgona/gorgonad.conf:ro
+      - ./client.conf:/etc/gorgona/gorgona.conf:ro
+    ports:
+      - "17775:7777"
