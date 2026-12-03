@@ -57,8 +57,14 @@ void alert_chain_process_insertion(Recipient *rec, Alert *new_alert,
                                     uint64_t remote_curr_hash) {
     new_alert->content_hash = alert_chain_compute_content(new_alert);
     int pos = find_insert_position(rec, new_alert->id);
+    /* Remote hashes are trusted only on a true append: the incoming link must
+     * continue exactly our current tip. On backfill or fork-merge the remote
+     * predecessor differs from ours, so the chain is rebuilt locally to keep
+     * it a pure function of the sorted alert set (same set = same hashes). */
+    bool true_append = (pos == rec->count) &&
+        (rec->count == 0 || remote_prev_hash == rec->alerts[rec->count - 1].curr_hash);
     /* 1. Если алерт пришел из сети (репликация) и у него уже есть эталонные хеши */
-    if (remote_curr_hash != 0) {
+    if (remote_curr_hash != 0 && true_append) {
         new_alert->prev_hash = remote_prev_hash;
         new_alert->curr_hash = remote_curr_hash;
     } else {
