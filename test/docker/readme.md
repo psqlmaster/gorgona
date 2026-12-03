@@ -121,6 +121,27 @@ done
 
 An alert sent from one node should come back on every other node.
 
+## Chain hash consistency
+
+`hash_check.sh` compares the hash chain of one key across all five nodes:
+every alert ID must carry the same "Hash in the chain" everywhere.
+
+```bash
+./test/docker/hash_check.sh [KEY] [COUNT]   # default: newest key on node-a, last 20
+```
+
+## Split-brain (simulation of github discussion #15)
+
+`partition_test.sh` isolates node-c from the docker network (the scripted
+iptables isolation of the discussion, done with `docker network disconnect`
+instead), sends diverging alerts on both sides of the partition, reconnects
+and waits for chain healing. It then requires identical hashes on all nodes
+and both messages visible on both former sides.
+
+```bash
+./test/docker/partition_test.sh   # takes a few minutes, exits non-zero on failure
+```
+
 ## Cleanup
 
 ```bash

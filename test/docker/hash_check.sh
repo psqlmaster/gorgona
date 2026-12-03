@@ -1,0 +1,35 @@
+#!/bin/bash
+# Compares the hash chain of one key across all five nodes: every alert ID
+# must carry the same "Hash in the chain" everywhere. Usage:
+#   ./hash_check.sh [KEY] [COUNT]   (default: newest key on node-a, last 20)
+COMPOSE="docker compose -f $(dirname "$0")/docker-compose.yml"
+NODES="node-a node-b node-c node-d node-e"
+KEY="$1"; COUNT="${2:-20}"
+
+if [ -z "$KEY" ]; then
+    KEY=$($COMPOSE exec -T node-a sh -c 'ls -t /etc/gorgona/*.pub | head -1 | xargs basename | sed s/.pub//')
+fi
+[ -z "$KEY" ] && { echo "no key found on node-a"; exit 1; }
+echo "checking key: $KEY (last $COUNT alerts)"
+
+TMP=$(mktemp -d); trap 'rm -rf $TMP' EXIT
+for n in $NODES; do
+    $COMPOSE exec -T "$n" sh -c "timeout 15 gorgona -v listen last $COUNT '$KEY'" 2>&1 \
+        | awk '/Alert ID:/{id=$NF} /Hash in the chain:/{print id, $NF}' | sort -n > "$TMP/$n"
+done
+
+REF="$TMP/node-a"
+[ -s "$REF" ] || { echo "FAIL node-a returned no alerts"; exit 1; }
+FAIL=0
+for n in $NODES; do
+    if diff -q "$REF" "$TMP/$n" >/dev/null; then
+        echo "PASS $n hashes match ($(wc -l < "$REF") alerts)"
+    else
+        echo "FAIL $n differs from node-a:"
+        diff "$REF" "$TMP/$n" | head -10
+        FAIL=1
+    fi
+done
+
+[ $FAIL -eq 0 ] && echo "HASH CHECK: OK" || echo "HASH CHECK: FAILED"
+exit $FAIL
