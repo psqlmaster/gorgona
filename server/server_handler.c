@@ -853,7 +853,9 @@ void run_server(int server_fd) {
                                               "Disconnect while reading binary length prefix (n=%zd errno=%d)",
                                               r, (r < 0) ? errno : 0);
                                     cleanup_subscriber(i);
-                                    continue;
+                                    /* Leave the inner loop; the in_pos<4 check below
+                                     * returns control to the per-client loop */
+                                    break;
                                 }
                                 sub->in_pos += (int)r;
                             }
