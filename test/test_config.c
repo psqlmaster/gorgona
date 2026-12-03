@@ -62,7 +62,7 @@ END_TEST
 
 /* ===== Key argument normalization tests ===== */
 
-static char keys_dir[PATH_MAX];
+static char keys_dir[256];
 static char saved_conf_dir[256];
 
 /* fopen is mocked above, so plain open() is used to create the fixtures */
