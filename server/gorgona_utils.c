@@ -42,6 +42,12 @@ int shard_index_for_hash(const unsigned char *hash) {
     return (int)(h % (unsigned)g_num_shards);
 }
 
+int storage_total_recipients(void) {
+    int n = 0;
+    for (int s = 0; s < g_num_shards; s++) n += g_shards[s].storage.recipient_count;
+    return n;
+}
+
 uint64_t storage_get_max_alert_id(void) {
     uint64_t m = 0;
     for (int s = 0; s < g_num_shards; s++)

@@ -46,11 +46,12 @@ void perform_graceful_shutdown(void) {
     /* Layer 2: Save discovered peers to cache */
     mesh_save_peers_cache();
     /* Layer 1: ПРИНУДИТЕЛЬНО сохраняем актуальное состояние всех баз из RAM на диск */
-    if (use_disk_db && g_storage.recipients && g_storage.recipient_count > 0) {
-        log_event("INFO", -1, NULL, 0, "Flushing %d recipient databases to disk...", g_storage.recipient_count);
-        for (int r = 0; r < g_storage.recipient_count; r++) {
-            if (g_storage.recipients[r].count > 0) {
-                alert_db_sync(&g_storage.recipients[r]);
+    if (use_disk_db && storage_total_recipients() > 0) {
+        log_event("INFO", -1, NULL, 0, "Flushing %d recipient databases to disk...", storage_total_recipients());
+        for (int sh = 0; sh < g_num_shards; sh++)
+        for (int r = 0; r < g_shards[sh].storage.recipient_count; r++) {
+            if (g_shards[sh].storage.recipients[r].count > 0) {
+                alert_db_sync(&g_shards[sh].storage.recipients[r]);
             }
         }
     }
@@ -413,10 +414,7 @@ int main(int argc, char *argv[]) {
     }
     log_event("INFO", -1, NULL, 0, "Gorgona Server %s is starting...", VERSION);
 
-    /* Initialize internal data structures */
-    g_storage.recipients = NULL;
-    g_storage.recipient_count = 0;
-    g_storage.recipient_capacity = 0;
+    /* Shard pools are zero-initialized statically. */
 
     /* Arrays are calloc'ed by conn_ctx_init; nothing else to reset. */
 

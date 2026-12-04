@@ -300,8 +300,10 @@ void mesh_request_chain_sync(int sub_index) {
     chain_sync_in_progress = true;
     chain_sync_started_at  = now;
     chain_sync_owner_fd    = g_conn.subscribers[sub_index].sock;
-    for (int r = 0; r < g_storage.recipient_count; r++) {
-        Recipient *rec = &g_storage.recipients[r];
+    for (int sh = 0; sh < g_num_shards; sh++)
+    for (int r = 0; r < g_shards[sh].storage.recipient_count; r++) {
+        StorageCtx *st = &g_shards[sh].storage;
+        Recipient *rec = &st->recipients[r];
         if (rec->count == 0) continue;
         char *hash_b64 = base64_encode(rec->hash, PUBKEY_HASH_LEN);
         if (!hash_b64) continue;
@@ -823,8 +825,10 @@ static void process_sync(int i, char *buffer) {
         last_sync_time[i] = now;
     }
     int count = 0;
-    for (int r = 0; r < g_storage.recipient_count; r++) {
-        Recipient *rec = &g_storage.recipients[r];
+    for (int sh = 0; sh < g_num_shards; sh++)
+    for (int r = 0; r < g_shards[sh].storage.recipient_count; r++) {
+        StorageCtx *st = &g_shards[sh].storage;
+        Recipient *rec = &st->recipients[r];
         for (int a = 0; a < rec->count; a++) {
             /* 
              * We send ALL alerts with ID > last_id, regardless of 'active' status.
