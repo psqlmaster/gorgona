@@ -35,10 +35,10 @@ void read_config(const char *config_path, int *port, int *max_alerts, int *max_c
     strncpy(gorgona_conf_dir, DEFAULT_CONF_DIR, sizeof(gorgona_conf_dir) - 1);
     gorgona_conf_dir[sizeof(gorgona_conf_dir) - 1] = '\0';
 
-    remote_peer_count = 0;
+    g_mesh.remote_peer_count = 0;
     static bool first_init = true;
     if (first_init) {
-        remote_peer_count = 0;
+        g_mesh.remote_peer_count = 0;
         cluster_node_count = 0;
         first_init = false;
     }
@@ -156,12 +156,12 @@ void read_config(const char *config_path, int *port, int *max_alerts, int *max_c
                         n->discovered_at = time(NULL);
                         n->last_seen = time(NULL);
                     }
-                    if (remote_peer_count < MAX_PEERS) {
-                        strncpy(remote_peers[remote_peer_count].addr, value, sizeof(remote_peers[remote_peer_count].addr) - 1);
-                        remote_peers[remote_peer_count].port = p_port;
-                        remote_peers[remote_peer_count].sd = -1;
-                        remote_peers[remote_peer_count].active = false;
-                        remote_peer_count++;
+                    if (g_mesh.remote_peer_count < MAX_PEERS) {
+                        strncpy(g_mesh.remote_peers[g_mesh.remote_peer_count].addr, value, sizeof(g_mesh.remote_peers[g_mesh.remote_peer_count].addr) - 1);
+                        g_mesh.remote_peers[g_mesh.remote_peer_count].port = p_port;
+                        g_mesh.remote_peers[g_mesh.remote_peer_count].sd = -1;
+                        g_mesh.remote_peers[g_mesh.remote_peer_count].active = false;
+                        g_mesh.remote_peer_count++;
                     }
                 }
             }

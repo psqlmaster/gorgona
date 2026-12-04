@@ -29,16 +29,13 @@
 FILE *log_file = NULL;
 StorageCtx g_storage = {0};
 ConnCtx g_conn = {0};
+MeshCtx g_mesh = {0};
 int max_alerts = DEFAULT_MAX_ALERTS;
 size_t max_log_size = DEFAULT_MAX_LOG_SIZE;
 char log_level[32] = DEFAULT_LOG_LEVEL;
 size_t max_message_size = DEFAULT_MAX_MESSAGE_SIZE;
 int use_disk_db = 0;
 static time_t last_rotation_check = 0;
-ReplLogEntry repl_ring[REPL_RING_SIZE];
-int repl_ring_head = 0;
-PeerConfig remote_peers[MAX_PEERS];
-int remote_peer_count = 0;
 char sync_psk[64] = DEFAULT_SYNC_PSK;
 int max_alert_ttl = DEFAULT_MAX_ALERT_TTL;
 
@@ -738,10 +735,10 @@ int alert_cmp_desc(const void *a, const void *b) {
  * Adds an entry for a new alert to the circular log. 
  */
 void add_to_repl_ring(uint64_t id, const unsigned char *hash) {
-    repl_ring[repl_ring_head].id = id;
-    memcpy(repl_ring[repl_ring_head].pubkey_hash, hash, PUBKEY_HASH_LEN);
+    g_mesh.repl_ring[g_mesh.repl_ring_head].id = id;
+    memcpy(g_mesh.repl_ring[g_mesh.repl_ring_head].pubkey_hash, hash, PUBKEY_HASH_LEN);
     
-    repl_ring_head = (repl_ring_head + 1) % REPL_RING_SIZE;
+    g_mesh.repl_ring_head = (g_mesh.repl_ring_head + 1) % REPL_RING_SIZE;
 }
 
 /**

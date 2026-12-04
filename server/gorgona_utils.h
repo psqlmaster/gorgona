@@ -127,12 +127,18 @@ extern size_t max_message_size;
 extern int verbose;
 extern int use_disk_db;
 
-/* Global replication variables */
-extern PeerConfig remote_peers[MAX_PEERS];
-extern int remote_peer_count;
+/* Mesh state: known peers and the replication ring.
+ * sync_psk/sync_interval stay config globals until ConfigCtx. */
+typedef struct {
+    PeerConfig remote_peers[MAX_PEERS];
+    int remote_peer_count;
+    ReplLogEntry repl_ring[REPL_RING_SIZE];
+    int repl_ring_head;
+} MeshCtx;
+
+extern MeshCtx g_mesh;
+
 extern char sync_psk[64];
-extern ReplLogEntry repl_ring[REPL_RING_SIZE];
-extern int repl_ring_head;
 extern int sync_interval;
 
 /* Function declarations */

@@ -93,10 +93,10 @@ void cleanup_subscriber(int index) {
     strncpy(disconnected_ip, g_conn.subscribers[index].ip_address, sizeof(disconnected_ip) - 1);
 
     /* If it was an outgoing party, mark it as inactive in the global list */
-    for (int p = 0; p < remote_peer_count; p++) {
-        if (remote_peers[p].sd == sd) {
-            remote_peers[p].active = false;
-            remote_peers[p].sd = -1;
+    for (int p = 0; p < g_mesh.remote_peer_count; p++) {
+        if (g_mesh.remote_peers[p].sd == sd) {
+            g_mesh.remote_peers[p].active = false;
+            g_mesh.remote_peers[p].sd = -1;
             break;
         }
     }
@@ -1115,7 +1115,7 @@ void run_server(int server_fd) {
                                                 "  - Logging Level: %s\n",
                                                 node_ip, node_port, VERSION, ud, uh, um,
                                                 active_clients, max_clients,
-                                                authenticated_peers, remote_peer_count,
+                                                authenticated_peers, g_mesh.remote_peer_count,
                                                 use_disk_db ? "Persistent (Disk)" : "Ephemeral (Memory)",
                                                 g_storage.recipient_count, live_alerts, current_max_id,
                                                 (double)total_bytes / (1024 * 1024), total_waste, vacuum_threshold, vacuum_check_interval,
