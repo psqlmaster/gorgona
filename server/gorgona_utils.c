@@ -50,17 +50,23 @@ int storage_total_recipients(void) {
 
 uint64_t storage_get_max_alert_id(void) {
     uint64_t m = 0;
-    for (int s = 0; s < g_num_shards; s++)
-        if (g_shards[s].storage.max_alert_id > m)
-            m = g_shards[s].storage.max_alert_id;
+    for (int s = 0; s < g_num_shards; s++) {
+        uint64_t v = __atomic_load_n(&g_shards[s].storage.max_alert_id, __ATOMIC_ACQUIRE);
+        if (v > m) m = v;
+    }
     return m;
 }
 
 void storage_bump_max_alert_id(uint64_t id) {
-    /* With M=1 this is the old direct write; per-shard CAS comes in 6b. */
-    for (int s = 0; s < g_num_shards; s++)
-        if (id > g_shards[s].storage.max_alert_id)
-            g_shards[s].storage.max_alert_id = id;
+    /* CAS-max on every shard watermark; safe from any worker thread. */
+    for (int s = 0; s < g_num_shards; s++) {
+        uint64_t cur = __atomic_load_n(&g_shards[s].storage.max_alert_id, __ATOMIC_RELAXED);
+        while (id > cur &&
+               !__atomic_compare_exchange_n(&g_shards[s].storage.max_alert_id, &cur, id,
+                                           true, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            /* cur refreshed by CAS */
+        }
+    }
 }
 
 /* Convenience alias: legacy code paths that operate on "the" storage in

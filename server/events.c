@@ -9,6 +9,7 @@
 #include "commands.h"
 #include "metrics.h"
 #include "gorgona_utils.h"
+#include "snowflake.h"
 
 #define EVQ_CAP 2048
 
@@ -156,6 +157,7 @@ void evq_request_stop(void) {
 void *core_worker(void *arg) {
     int qidx = (int)(intptr_t)arg;
     Queue *q = &queues[qidx];
+    snowflake_set_worker((uint16_t)qidx);   /* per-worker unique ID stream */
     for (;;) {
         Ev e;
         if (!evq_pop_q(q, &e, true)) return NULL;   /* stopped */

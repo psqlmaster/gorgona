@@ -21,6 +21,8 @@ extern uint64_t last_timestamp;
 /* Generating a Snowflake ID */
 uint64_t generate_snowflake_id(void);
 void snowflake_init(void);
+/* Bind the calling thread to a worker slot (0-15) for lock-free unique IDs. */
+void snowflake_set_worker(uint16_t worker);
 
 /**
  * Extracts timestamp from ID. 
