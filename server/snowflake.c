@@ -11,9 +11,16 @@
 #include <unistd.h>
 #include <string.h>
 
-/* Internal state for ID generation */
-atomic_uint_least16_t sequence = 0;
-uint64_t last_timestamp = 0;
+/* Per-thread generator state: with M core workers each thread mints its own
+ * ID stream; uniqueness across workers comes from the worker bits folded
+ * into node_id (see snowflake_set_worker). No locks on the hot path. */
+static __thread uint16_t tl_sequence = 0;
+static __thread uint64_t tl_last_timestamp = 0;
+static __thread uint16_t tl_worker = 15;   /* 15 = conn/main default */
+
+void snowflake_set_worker(uint16_t worker) {
+    tl_worker = worker & 0x0F;
+}
 
 /* Node ID for distributed uniqueness (11 bits = 0-2047) */
 static uint64_t node_id = 0;
@@ -62,36 +69,39 @@ uint64_t generate_snowflake_id(void) {
     }
     uint64_t timestamp = current_ms() - SNOWFLAKE_EPOCH;
     /* 1. CLOCK SKEW PROTECTION */
-    if (timestamp < last_timestamp) {
+    if (timestamp < tl_last_timestamp) {
         if (verbose) {
             log_event("WARN", -1, NULL, 0,
-                     "Clock skew detected! Waiting %" PRIu64 "ms", (last_timestamp - timestamp));
+                     "Clock skew detected! Waiting %" PRIu64 "ms", (tl_last_timestamp - timestamp));
         }
-        while ((current_ms() - SNOWFLAKE_EPOCH) <= last_timestamp) {
+        while ((current_ms() - SNOWFLAKE_EPOCH) <= tl_last_timestamp) {
             /* Busy-wait */
         }
         timestamp = current_ms() - SNOWFLAKE_EPOCH;
     }
-    /* 2. SEQUENCE MANAGEMENT */
-    if (timestamp == last_timestamp) {
-        sequence = (sequence + 1) & 0xFFF;
-        if (sequence == 0) {
-            while ((current_ms() - SNOWFLAKE_EPOCH) <= last_timestamp) {
+    /* 2. SEQUENCE MANAGEMENT (thread-local) */
+    if (timestamp == tl_last_timestamp) {
+        tl_sequence = (tl_sequence + 1) & 0xFFF;
+        if (tl_sequence == 0) {
+            while ((current_ms() - SNOWFLAKE_EPOCH) <= tl_last_timestamp) {
                 /* Wait for the clock to tick */
             }
             timestamp = current_ms() - SNOWFLAKE_EPOCH;
         }
     } else {
-        sequence = 0;
+        tl_sequence = 0;
     }
-    last_timestamp = timestamp;
+    tl_last_timestamp = timestamp;
     /* 3. ID COMPOSITION (Standard Twitter Snowflake Layout)
      * Layout: [1 bit sign(0)][41 bits timestamp][10 bits node_id][12 bits sequence]
      * Total: 64 bits. 
      * CRITICAL: Timestamp is in the MOST significant bits, ensuring that 
      * NEWER IDs are ALWAYS numerically larger, preserving chronological sorting!
      */
-    return (timestamp << 22) | (node_id << 12) | (uint16_t)sequence;
+    /* Low 4 bits of the node field carry the worker index so concurrent
+     * generators on one host never collide; timestamp stays most-significant. */
+    uint64_t eff_node = (node_id & ~0x0FFULL) | ((node_id << 4) & 0xF0ULL) | tl_worker;
+    return (timestamp << 22) | (eff_node << 12) | tl_sequence;
 }
 
 time_t snowflake_to_timestamp(uint64_t id) {
