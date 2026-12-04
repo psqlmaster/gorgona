@@ -134,6 +134,9 @@ void cleanup_subscriber(int index) {
     if (g_conn.subscribers[index].in_buffer) free(g_conn.subscribers[index].in_buffer);
     g_conn.subscribers[index].in_buffer = NULL;
     g_conn.subscribers[index].in_pos = 0;
+    free(g_conn.subscribers[index].rb);
+    g_conn.subscribers[index].rb = NULL;
+    g_conn.subscribers[index].rb_len = g_conn.subscribers[index].rb_pos = 0;
 }
 
 /**
@@ -142,6 +145,9 @@ void cleanup_subscriber(int index) {
  */
 void enqueue_message(int sub_index, const char *msg, size_t msg_len) {
     if (!msg || msg_len == 0) return;
+    /* Never queue for a dead slot: the index may be reused by a new
+     * connection and the stale payload would be flushed to it. */
+    if (sub_index < 0 || sub_index >= max_clients || g_conn.client_sockets[sub_index] <= 0) return;
     /* Performance Logging */
     if (verbose || log_level[0] == 'd' || log_level[0] == 'D') {
         char cmd_hint[32] = {0};
@@ -194,6 +200,7 @@ void enqueue_message(int sub_index, const char *msg, size_t msg_len) {
  * Queue plain text for sending (used for info/version commands).
  */
 void enqueue_text_only(int sub_index, const char *msg, size_t msg_len) {
+    if (sub_index < 0 || sub_index >= max_clients || g_conn.client_sockets[sub_index] <= 0) return;
     OutBuffer *new_buf = malloc(sizeof(OutBuffer));
     if (!new_buf) return;
     new_buf->data = malloc(msg_len);
@@ -416,8 +423,629 @@ void try_connect_peers() {
 /*
  * Main server loop using select().
  */
+#define RBUF_CAP 65536
+
+/* Return codes of the per-byte READ_LEN machine */
+#define RL_NEXT 0   /* consume next buffered byte */
+#define RL_MSG  1   /* binary prefix complete, payload state next */
+#define RL_EXIT 2   /* connection closed or reading must stop */
+
+static void handle_text_line(int i, Subscriber *sub, int sd) {
+                                sub->in_buffer[sub->in_pos] = '\0';
+                                trim_string(sub->in_buffer);
+
+                                if (strlen(sub->in_buffer) > 0) {
+                                    log_event("DEBUG", sd, sub->ip_address, sub->port, "Text command received: %s", sub->in_buffer);
+
+                                    /* Command Handlers (info, help, status...) */
+                                    if (strcmp(sub->in_buffer, "help") == 0) {
+                                        const char *h_msg = "--- Gorgona Node Help ---\nCommands: help, info, status <psk>\n";
+                                        enqueue_text_only(i, h_msg, strlen(h_msg));
+                                        sub->close_after_send = true;
+                                    } 
+                                    /* COMMAND: info / ? - Node identification and uptime (no version disclosure) */
+                                    else if (strcmp(sub->in_buffer, "info") == 0 || strcmp(sub->in_buffer, "?") == 0) {
+                                        time_t now = time(NULL);
+                                        double uptime_sec = difftime(now, server_start_time);
+                                        int d = (int)(uptime_sec / 86400);
+                                        int h = (int)((uptime_sec / 3600) - (d * 24));
+                                        int m = (int)((uptime_sec / 60) - (d * 1440) - (h * 60));
+
+                                        char info_msg[256];
+                                        int info_len = snprintf(info_msg, sizeof(info_msg),
+                                            "Gorgona Node | Uptime: %dd %dh %dm\nGoodbye Sir.\n", d, h, m);
+                                        enqueue_text_only(i, info_msg, info_len);
+                                        sub->close_after_send = true;
+                                    } 
+                                    /* COMMAND: status <psk> - Authenticated diagnostic report */
+                                    else if (strncmp(sub->in_buffer, "status", 6) == 0) {
+                                        char *provided_psk = sub->in_buffer + 6;
+                                        while (*provided_psk == ' ') provided_psk++; 
+
+                                        if (provided_psk[0] == '\0' || strcmp(provided_psk, sync_psk) != 0) {
+                                            log_event("WARN", sd, sub->ip_address, sub->port, "Unauthorized status request");
+                                            enqueue_text_only(i, "Error: Unauthorized\n", 19);
+                                        } else {
+                                            /* 1. Предварительная очистка базы по логическому времени Pulse */
+                                            run_global_maintenance();
+
+                                            char status_msg[4096];
+                                            int pos = 0; 
+//                                          time_t now = time(NULL);
+                                            time_t logical_now = get_cluster_logical_time();
+
+                                            /* Получаем IP и порт сервера */
+                                            struct sockaddr_in node_addr;
+                                            socklen_t node_addr_len = sizeof(node_addr);
+                                            char node_ip[INET_ADDRSTRLEN] = "0.0.0.0";
+                                            int node_port = 0;
+                                            if (getsockname(sd, (struct sockaddr *)&node_addr, &node_addr_len) == 0) {
+                                                inet_ntop(AF_INET, &node_addr.sin_addr, node_ip, sizeof(node_ip));
+                                                node_port = ntohs(node_addr.sin_port);
+                                            }
+
+                                            /* 2. Метрики соединений */
+                                            int active_clients = 0;
+                                            int authenticated_peers = 0;
+                                            for (int j = 0; j < max_clients; j++) {
+                                                if (g_conn.client_sockets[j] > 0) {
+                                                    if (g_conn.subscribers[j].auth_state == AUTH_OK) {
+                                                        if (g_conn.subscribers[j].type == SUB_TYPE_PEER) authenticated_peers++;
+                                                        else active_clients++;
+                                                    }
+                                                }
+                                            }
+
+                                            /* 3. Расчет метрик хранилища по живой памяти */
+                                            int live_alerts = 0;
+                                            int total_waste = 0;
+                                            size_t total_bytes = 0;
+                                            time_t oldest_ts = 0;
+                                            /* Debug counters */
+                                            int dbg_active = 0;
+                                            int dbg_expired_active = 0;
+                                            int dbg_tombstone_active = 0;
+                                            int dbg_locked = 0;          /* unlock_at > now */
+                                            int dbg_normal_live = 0;
+                                            for (int r = 0; r < g_storage.recipient_count; r++) {
+                                                Recipient *rec = &g_storage.recipients[r];
+                                                total_waste += rec->waste_count;
+                                                total_bytes += rec->used_size;
+                                                for (int a = 0; a < rec->count; a++) {
+                                                    Alert *al = &rec->alerts[a];
+                                                    if (!al->active)
+                                                        continue;
+                                                    dbg_active++;
+                                                    /* Просроченные, но ещё active */
+                                                    if (al->expire_at != 0 && al->expire_at <= logical_now) {
+                                                        dbg_expired_active++;
+                                                        continue;
+                                                    }
+                                                    /* Tombstone detection (plaintext после decode в storage_add_alert) */
+                                                    bool is_tomb = false;
+                                                    if (al->text && al->text_len >= 10) {
+                                                        if (strncmp((char*)al->text, "TOMBSTONE|", 10) == 0)
+                                                            is_tomb = true;
+                                                        /* на всякий случай — если вдруг лежит base64 */
+                                                        else if (al->text_len >= 14 && memcmp(al->text, "VE9NQlNUT05FfA", 14) == 0)
+                                                            is_tomb = true;
+                                                    }
+                                                    if (is_tomb) {
+                                                        dbg_tombstone_active++;
+                                                        continue;
+                                                    }
+                                                    /* Locked (ещё не unlock) */
+                                                    if (al->unlock_at > logical_now) {
+                                                        dbg_locked++;
+                                                        /* по желанию можно не считать их в live, как в режиме LIVE клиента */
+                                                        /* continue; не считаем в live_alerts */
+                                                    }
+                                                    live_alerts++;
+                                                    dbg_normal_live++;
+                                                    if (oldest_ts == 0 || al->create_at < oldest_ts)
+                                                        oldest_ts = al->create_at;
+                                                }
+                                            }
+                                            /* Один раз за status — пишем разбивку */
+                                            log_event("DEBUG", -1, NULL, 0,
+                                                      "[STATUS] live_alerts breakdown: total_active=%d, expired_active=%d, "
+                                                      "tombstone_active=%d, locked=%d, normal_live=%d → reported_live=%d",
+                                                      dbg_active, dbg_expired_active, dbg_tombstone_active,
+                                                      dbg_locked, dbg_normal_live, live_alerts);
+                                            /* Per-recipient breakdown (только если log_level debug) */
+                                            if (log_level[0] == 'd' || log_level[0] == 'D') {
+                                                for (int r = 0; r < g_storage.recipient_count; r++) {
+                                                    Recipient *rec = &g_storage.recipients[r];
+                                                    int rec_live = 0;
+                                                    int rec_tomb = 0;
+                                                    int rec_active = 0;
+
+                                                    for (int a = 0; a < rec->count; a++) {
+                                                        Alert *al = &rec->alerts[a];
+                                                        if (!al->active) continue;
+                                                        rec_active++;
+
+                                                        bool is_tomb = (al->text && al->text_len >= 10 &&
+                                                                        strncmp((char*)al->text, "TOMBSTONE|", 10) == 0);
+                                                        if (is_tomb) {
+                                                            rec_tomb++;
+                                                            continue;
+                                                        }
+                                                        if (al->expire_at != 0 && al->expire_at <= logical_now)
+                                                            continue;
+
+                                                        rec_live++;
+                                                    }
+
+                                                    char *h_b64 = base64_encode(rec->hash, PUBKEY_HASH_LEN);
+                                                    log_event("DEBUG", -1, NULL, 0,
+                                                              "[STATUS] rec[%d] %s: count=%d active=%d tomb=%d live=%d last_id=%" PRIu64,
+                                                              r, h_b64 ? h_b64 : "?", rec->count, rec_active, rec_tomb, rec_live,
+                                                              rec->count > 0 ? rec->alerts[rec->count-1].id : 0);
+                                                    if (h_b64) free(h_b64);
+                                                }
+}
+
+                                            /* 4. Formatting of Time Stamps (Cluster Pulse Time) */
+                                            uint64_t current_max_id = get_max_alert_id();
+                                            char pulse_time_str[32] = "N/A";
+                                            char oldest_time_str[32] = "N/A";
+                                            struct tm tm_res;
+
+                                            if (current_max_id > 0) {
+                                                time_t pulse_t = snowflake_to_timestamp(current_max_id);
+                                                if (gmtime_r(&pulse_t, &tm_res)) strftime(pulse_time_str, 32, "%Y-%m-%d %H:%M:%S", &tm_res);
+                                            }
+                                            if (oldest_ts > 0) {
+                                                if (gmtime_r(&oldest_ts, &tm_res)) strftime(oldest_time_str, 32, "%Y-%m-%d %H:%M:%S", &tm_res);
+                                            }
+
+                                            double uptime_sec = difftime(logical_now, server_start_time);
+                                            int ud = (int)(uptime_sec/86400), uh = (int)(uptime_sec/3600)%24, um = (int)(uptime_sec/60)%60;
+
+                                            /* 5. Финальная сборка в вашем оригинальном формате */
+                                            pos += snprintf(status_msg + pos, sizeof(status_msg) - pos,
+                                                "--- Gorgona Node [%s %d] Detailed Status ---\n" 
+                                                "Version: %s\n"
+                                                "Uptime: %dd %dh %dm\n"
+                                                "Connections:\n"
+                                                "  - Active Clients: %d / %d\n"
+                                                "  - Authenticated Peers: %d / %d (connected)\n"
+                                                "Storage Metrics:\n"
+                                                "  - DB Storage Mode: %s\n"
+                                                "  - Unique Recipients (Keys): %d\n"
+                                                "  - Active Alerts (Live): %d\n"
+                                                "  - Cluster Pulse (MaxID): %" PRIu64 "\n"
+                                                "  - Database Size: %.2f MB\n"
+                                                "  - Disk Waste (Awaiting Vacuum): %d\n"
+                                                "  - Vacuum Threshold: %d%%\n"
+                                                "  - Vacuum CHeck Interval: %d sec\n"
+                                                "  - History Starts From:  [%s UTC]\n"
+                                                "  - Last Data Ingest:     [%s UTC]\n"
+                                                "Operational Configuration:\n"
+                                                "  - Max Alerts per Key: %d\n"
+                                                "  - Max Alert TTL: %d seconds (%.1f days)\n"
+                                                "  - Max Message Size: %zu MB\n"
+                                                "  - Logging Level: %s\n",
+                                                node_ip, node_port, VERSION, ud, uh, um,
+                                                active_clients, max_clients,
+                                                authenticated_peers, g_mesh.remote_peer_count,
+                                                use_disk_db ? "Persistent (Disk)" : "Ephemeral (Memory)",
+                                                g_storage.recipient_count, live_alerts, current_max_id,
+                                                (double)total_bytes / (1024 * 1024), total_waste, vacuum_threshold, vacuum_check_interval,
+                                                oldest_time_str, pulse_time_str,
+                                                max_alerts, max_alert_ttl, (double)max_alert_ttl / 86400.0,
+                                                (size_t)(max_message_size / (1024 * 1024)), log_level
+                                            );
+
+                                            /* 6. Секция L2 Топологии */
+                                            mesh_recalculate_scores();
+                                            int *sorted_idx = mesh_get_sorted_indices();
+                                            pos += snprintf(status_msg + pos, sizeof(status_msg) - pos, 
+                                                            "--- L2 Cluster Topology (Known nodes: %d) ---\n", cluster_node_count);
+
+                                            if (sorted_idx) {
+                                                for (int k = 0; k < cluster_node_count && pos < (int)sizeof(status_msg) - 256; k++) {
+                                                    int n = sorted_idx[k];
+                                                    MeshNode *node = &cluster_nodes[n];
+                                                    char display_addr[1024];
+                                                    if (node->resolved_ip[0] != '\0' && strcmp(node->addr, node->resolved_ip) != 0) {
+                                                        snprintf(display_addr, sizeof(display_addr), "%.500s (%.500s)", node->addr, node->resolved_ip); 
+                                                    } else {
+                                                        snprintf(display_addr, sizeof(display_addr), "%.1023s", node->addr); 
+                                                    }
+                                                    const char *state_str;
+                                                    if (node->status == PEER_STATUS_AUTHENTICATED) {
+                                                        state_str = "UP";
+                                                    } else if (node->is_seed) {
+                                                        state_str = "WAIT";          /* offline seed — не DEAD */
+                                                    } else {
+                                                        state_str = "DEAD";
+                                                    }
+
+                                                    pos += snprintf(status_msg + pos, sizeof(status_msg) - pos,
+                                                        "  [%-40s:%-5d] Score: %.2f | RTT: %6.1f ms | Spd: %6.1f KB/s | %s [%s]\n",
+                                                        display_addr, node->port, node->metrics.gorgona_score,
+                                                        node->metrics.last_rtt, node->metrics.rolling_avg_speed / 1024.0,
+                                                        node->is_seed ? "SEED" : (node->is_cached ? "CACHE" : "PEX "),
+                                                        state_str);
+                                                }
+                                                free(sorted_idx);
+                                            }
+                                            pos += snprintf(status_msg + pos, sizeof(status_msg) - pos, 
+                                                            "-----------------------------------------------------\n");
+                                            enqueue_text_only(i, status_msg, pos);
+                                        }
+                                        sub->close_after_send = true;
+                                    }
+                                    /* COMMAND: sync <psk> - Trigger immediate Mesh Anti-Entropy Sync */
+                                    else if (strncmp(sub->in_buffer, "sync", 4) == 0) {
+                                        char *provided_psk = sub->in_buffer + 4;
+                                        while (*provided_psk == ' ') provided_psk++; 
+                                        if (provided_psk[0] == '\0' || strcmp(provided_psk, sync_psk) != 0) {
+                                            log_event("WARN", sd, sub->ip_address, sub->port, "Unauthorized sync request");
+                                            enqueue_text_only(i, "Error: Unauthorized\n", 19);
+                                        } else {
+                                            int triggered = 0;
+                                            /* Reset the lock flags and force a sync with all peers */
+                                            chain_sync_in_progress = false;
+                                            chain_sync_owner_fd = -1;
+                                            for (int p = 0; p < max_clients; p++) {
+                                                if (g_conn.client_sockets[p] > 0 && 
+                                                    g_conn.subscribers[p].type == SUB_TYPE_PEER && 
+                                                    g_conn.subscribers[p].auth_state == AUTH_OK) {
+                                                    mesh_request_chain_sync(p);
+                                                    triggered++;
+                                                }
+                                            }
+                                            char sync_resp[128];
+                                            int r_len = snprintf(sync_resp, sizeof(sync_resp), 
+                                                "OK: Chain audit and synchronization triggered across %d peers\n", triggered);
+                                            enqueue_text_only(i, sync_resp, r_len);
+                                        }
+                                        sub->close_after_send = true;
+                                    }
+                                    /* Handle unknown text commands */
+                                    else {
+                                        log_event("WARN", sd, sub->ip_address, sub->port, "Unknown text command: %s", sub->in_buffer);
+                                        enqueue_text_only(i, "Error: Unknown command. Type 'help' for options.\n", 50);
+                                        sub->close_after_send = true;
+                                    }
+                                }
+    sub->in_pos = 0;
+}
+
+static int readlen_byte(int i, Subscriber *sub, int sd, char byte) {
+                        /* 3. DETECTION OF PLAIN HTTP (GET ) */
+                        /* Only the first byte of a line may start an HTTP request;
+                         * 'G' inside a command or PSK is regular payload */
+                        if (sub->in_pos == 0 && byte == 'G') {
+                            /* If Prometheus/User comes via plain HTTP, send 403 and close */
+                            const char *reject = "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\n\r\nPlease use HTTPS (Port 7777).\r\n";
+                            send(sd, reject, strlen(reject), 0);
+                            cleanup_subscriber(i);
+                            return RL_EXIT;
+                        }
+
+                        /* 4. PROCESS GORGONA PAYLOAD (L1 DATA) */
+                        /* Text lines have no length prefix, grow the buffer on demand */
+                        if (sub->in_pos >= sub->in_cap) {
+                            if (sub->in_pos >= max_message_size) {
+                                log_event("WARN", sd, sub->ip_address, sub->port, "Text command buffer limit exceeded");
+                                enqueue_text_only(i, "Error: Command too long\n", 25);
+                                sub->close_after_send = true;
+                                return RL_NEXT;
+                            }
+                            size_t new_cap = (sub->in_cap > 0) ? sub->in_cap * 2 : 1024;
+                            if (new_cap > max_message_size) new_cap = max_message_size;
+                            char *grown = realloc(sub->in_buffer, new_cap);
+                            if (!grown) {
+                                log_event("ERROR", sd, sub->ip_address, sub->port,
+                                          "CRITICAL: Memory allocation failed growing text buffer");
+                                cleanup_subscriber(i);
+                                return RL_EXIT;
+                            }
+                            sub->in_buffer = grown;
+                            sub->in_cap = new_cap;
+                        }
+                        sub->in_buffer[sub->in_pos++] = byte;
+                        unsigned char protocol_first_byte = (unsigned char)sub->in_buffer[0];
+                        /* --- BINARY MODE DETECTION --- */
+                        if (protocol_first_byte < 32 && protocol_first_byte != '\n' &&
+                            protocol_first_byte != '\r' && protocol_first_byte != '\t') {
+                            if (sub->in_pos == 1 && sub->auth_state == AUTH_NONE) {
+                                log_event("DEBUG", sd, sub->ip_address, sub->port,
+                                          "Client identified: Gorgona Binary Protocol");
+                                sub->auth_state = 99;
+                            }
+                            /* Remaining prefix bytes arrive one per call,
+                             * straight from the raw buffer. */
+                            if (sub->in_pos < 4) {
+                                return RL_NEXT;
+                            }
+                            /* Ровно 4 байта length собраны */
+                            {
+                                uint32_t temp_len;
+                                memcpy(&temp_len, sub->in_buffer, 4);
+                                temp_len = ntohl(temp_len);
+                                log_event("DEBUG", sd, sub->ip_address, sub->port,
+                                          "Binary Frame: temp_len=%u bytes (%.2f MB), max_limit=%zu bytes (%.2f MB)",
+                                          temp_len, temp_len / (1024.0 * 1024.0),
+                                          max_message_size, max_message_size / (1024.0 * 1024.0));
+                                if (temp_len > max_message_size || temp_len == 0) {
+                                    log_event("WARN", sd, sub->ip_address, sub->port,
+                                              "Rejected message: size %u (%.2f MB) exceeds max_message_size %zu (%.2f MB)",
+                                              temp_len, temp_len / (1024.0 * 1024.0),
+                                              max_message_size, max_message_size / (1024.0 * 1024.0));
+                                    char err_size[256];
+                                    int l = snprintf(err_size, sizeof(err_size),
+                                                     "Error: Message size (%u) exceeds limit (%zu bytes).\n",
+                                                     temp_len, max_message_size);
+                                    enqueue_message(i, err_size, l);
+                                    sub->close_after_send = true;
+                                    sub->in_pos = 0;
+                                    if (sub->in_buffer) {
+                                        free(sub->in_buffer);
+                                        sub->in_buffer = NULL;
+                                    }
+                                    /* Клиент сразу увидит обрыв, а не «тихое» забивание окна */
+                                    shutdown(sd, SHUT_RD);
+                                    return RL_EXIT;
+                                }
+                                sub->expected_msg_len = temp_len;
+                                char *new_binary_buf = malloc((size_t)sub->expected_msg_len + 1);
+                                if (new_binary_buf) {
+                                    free(sub->in_buffer);
+                                    sub->in_buffer = new_binary_buf;
+                                    sub->in_cap = (size_t)sub->expected_msg_len + 1;
+                                    sub->in_pos = 0;
+                                    sub->read_state = READ_MSG;
+                                    return RL_MSG;
+                                } else {
+                                    log_event("ERROR", sd, sub->ip_address, sub->port,
+                                              "CRITICAL: Memory allocation failed for payload (%u bytes)",
+                                              temp_len);
+                                    cleanup_subscriber(i);
+                                    return RL_EXIT;
+                                }
+                            }
+                        } 
+                        /* --- TEXT MODE DETECTION --- */
+                        else if (protocol_first_byte >= 32 || protocol_first_byte == '\n' || protocol_first_byte == '\r' || protocol_first_byte == '\t') {
+                            if (sub->in_pos == 1 && sub->auth_state == AUTH_NONE && byte != 'G') { 
+                                log_event("INFO", sd, sub->ip_address, sub->port, "Client identified: Gorgona Text/Interactive");
+                                sub->auth_state = 99;
+                            }
+                            if (byte == '\r') {
+                                sub->in_pos--; /* Ignore carriage returns */
+                                return RL_NEXT;
+                            }
+                            if (byte == '\n') {
+                                handle_text_line(i, sub, sd);
+                                return RL_NEXT;
+                            }
+                            /* Prevent text buffer overflow and DoS attempts via long strings */
+                            if (sub->in_pos >= max_message_size) {
+                                log_event("WARN", sd, sub->ip_address, sub->port, "Text command buffer limit exceeded");
+                                enqueue_text_only(i, "Error: Command too long\n", 25);
+                                sub->close_after_send = true;
+                                sub->in_pos = 0;
+                            }
+                        }
+    return RL_NEXT;
+}
+
+static void process_client_input(int i, int sd, int server_fd) {
+    Subscriber *sub = &g_conn.subscribers[i];
+
+    /* One pass consumes buffered bytes; the socket is read at most once
+     * per refill. Multiple frames from one batch parse back-to-back
+     * without extra select() iterations. */
+    for (;;) {
+        if (sub->read_state == READ_LEN) {
+            if (!sub->in_buffer) {
+                sub->in_buffer = malloc(1024);
+                if (!sub->in_buffer) {
+                    log_event("ERROR", sd, sub->ip_address, sub->port,
+                              "CRITICAL: Memory allocation failed for initial buffer (1KB)");
+                    cleanup_subscriber(i);
+                    return;
+                }
+                sub->in_pos = 0;
+                sub->in_cap = 1024;
+            }
+
+            if (sub->rb_pos >= sub->rb_len) {
+                char peek_byte;
+                ssize_t pr = recv(sd, &peek_byte, 1, MSG_PEEK);
+                if (pr > 0) {
+                    unsigned char first_byte = (unsigned char)peek_byte;
+                            /* 1. DETECTION OF HTTPS (0x16 = TLS Handshake) */
+                            if (first_byte == 0x16) {
+                                if (verbose) log_event("INFO", sd, sub->ip_address, sub->port, "HTTPS metrics probe detected. Forking to SSL handler.");
+                                pid_t pid = fork();
+                                if (pid < 0) {
+                                    log_event("ERROR", sd, sub->ip_address, sub->port, "Fork failed for HTTPS request");
+                                    cleanup_subscriber(i);
+                                    return;
+                                }
+                                if (pid == 0) {
+                                    /* --- CHILD PROCESS --- */
+                                    /* 1. Close the listener and ALL other client sockets to prevent resource leaks */
+                                    if (server_fd > 0) close(server_fd); 
+                                    for (int j = 0; j < max_clients; j++) {
+                                        if (g_conn.client_sockets[j] > 0 && g_conn.client_sockets[j] != sd) {
+                                            close(g_conn.client_sockets[j]);
+                                        }
+                                    }
+                                    /* 2. FIX: Correct fcntl logic to restore blocking mode */
+                                    int flags = fcntl(sd, F_GETFL, 0);
+                                    if (flags != -1) {
+                                        fcntl(sd, F_SETFL, flags & ~O_NONBLOCK);
+                                    }
+                                    alarm(600);                     /* 10 минут на обработку запроса */
+                                    signal(SIGALRM, _exit);
+                                    /* 3. Handle the metrics request (blocking OpenSSL call) */
+                                    handle_https_metrics_request(sd);
+                                    /* 4. Exit child immediately */
+                                    _exit(0); 
+                                } else {
+                                    /* --- PARENT PROCESS --- */
+                                    /* Close our reference to this socket as it's now handled by the child */
+                                    close(sd);
+                                    g_conn.client_sockets[i] = 0;
+                                    if (sub->in_buffer) {
+                                        free(sub->in_buffer);
+                                        sub->in_buffer = NULL;
+                                    }
+                                    memset(sub, 0, sizeof(Subscriber));
+                                    /* Parent stays in select() and handles other events */
+                                    return;
+                                }
+                            }
+                    if (!sub->rb) sub->rb = malloc(RBUF_CAP);
+                    if (!sub->rb) {
+                        log_event("ERROR", sd, sub->ip_address, sub->port,
+                                  "CRITICAL: Memory allocation failed for read buffer");
+                        cleanup_subscriber(i);
+                        return;
+                    }
+                    ssize_t rn = read(sd, sub->rb, RBUF_CAP);
+                    if (rn > 0) {
+                        sub->rb_len = (size_t)rn;
+                        sub->rb_pos = 0;
+                    } else if (rn == 0) {
+                                /* Connection closed by client while idle */
+                                if (sub->node_ptr && sub->node_ptr->port > 0) {
+                                    sub->port = sub->node_ptr->port;
+                                } 
+                                if (sub->type == SUB_TYPE_PEER && sub->auth_state == AUTH_OK) {
+                                    log_event("INFO", sd, sub->ip_address, sub->port, "Peer disconnected");
+                                } else if (verbose) {
+                                    log_event("DEBUG", sd, sub->ip_address, sub->port, "Client disconnected");
+                                } 
+                                if (g_conn.subscribers[i].out_head) {
+                                    /* FIN raced with a pending reply: let process_out flush it */
+                                    g_conn.subscribers[i].close_after_send = true;
+                                } else {
+                                cleanup_subscriber(i); 
+                                }
+                                if (sub->in_buffer) free(sub->in_buffer);
+                                sub->in_buffer = NULL; sub->in_pos = 0;
+                                return;  /* connection gone */
+                        return;
+                    } else if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                        log_event("ERROR", sd, sub->ip_address, sub->port, "Read error: %s", strerror(errno));
+                        if (g_conn.subscribers[i].out_head) {
+                            /* FIN raced with a pending reply: let process_out flush it */
+                            g_conn.subscribers[i].close_after_send = true;
+                        } else {
+                        cleanup_subscriber(i);
+                        }
+                        return;
+                    } else {
+                        return;  /* EAGAIN: wait for next select */
+                    }
+                } else if (pr == 0) {
+                                /* Connection closed by client while idle */
+                                if (sub->node_ptr && sub->node_ptr->port > 0) {
+                                    sub->port = sub->node_ptr->port;
+                                } 
+                                if (sub->type == SUB_TYPE_PEER && sub->auth_state == AUTH_OK) {
+                                    log_event("INFO", sd, sub->ip_address, sub->port, "Peer disconnected");
+                                } else if (verbose) {
+                                    log_event("DEBUG", sd, sub->ip_address, sub->port, "Client disconnected");
+                                } 
+                                if (g_conn.subscribers[i].out_head) {
+                                    /* FIN raced with a pending reply: let process_out flush it */
+                                    g_conn.subscribers[i].close_after_send = true;
+                                } else {
+                                cleanup_subscriber(i); 
+                                }
+                                if (sub->in_buffer) free(sub->in_buffer);
+                                sub->in_buffer = NULL; sub->in_pos = 0;
+                                return;  /* connection gone */
+                    return;
+                } else {
+                    if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                        log_event("ERROR", sd, sub->ip_address, sub->port, "Read error: %s", strerror(errno));
+                        if (g_conn.subscribers[i].out_head) {
+                            /* FIN raced with a pending reply: let process_out flush it */
+                            g_conn.subscribers[i].close_after_send = true;
+                        } else {
+                        cleanup_subscriber(i);
+                        }
+                    }
+                    return;
+                }
+            }
+
+            while (sub->rb_pos < sub->rb_len) {
+                int rc = readlen_byte(i, sub, sd, (char)sub->rb[sub->rb_pos++]);
+                if (rc == RL_EXIT) return;
+                if (rc == RL_MSG) break;
+            }
+            if (sub->read_state != READ_MSG) continue;  /* rb drained, refill */
+        }
+
+        if (sub->read_state == READ_MSG) {
+            size_t avail = sub->rb_len - sub->rb_pos;
+            size_t need = (size_t)sub->expected_msg_len - sub->in_pos;
+            size_t take = (avail < need) ? avail : need;
+            if (take > 0) {
+                memcpy(sub->in_buffer + sub->in_pos, sub->rb + sub->rb_pos, take);
+                sub->rb_pos += take;
+                sub->in_pos += take;
+            }
+            if (sub->in_pos < (size_t)sub->expected_msg_len) {
+                ssize_t v = read(sd, sub->in_buffer + sub->in_pos,
+                                 (size_t)sub->expected_msg_len - sub->in_pos);
+                if (v > 0) {
+                    sub->in_pos += (size_t)v;
+                } else if (v == 0) {
+                    log_event("INFO", sd, sub->ip_address, sub->port, "Disconnected during payload transmission");
+                    if (g_conn.subscribers[i].out_head) {
+                        /* FIN raced with a pending reply: let process_out flush it */
+                        g_conn.subscribers[i].close_after_send = true;
+                    } else {
+                    cleanup_subscriber(i);
+                    }
+                    if (sub->in_buffer) free(sub->in_buffer);
+                    sub->in_buffer = NULL; sub->in_pos = 0;
+                    return;
+                } else if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                    log_event("ERROR", sd, sub->ip_address, sub->port, "Payload read error: %s", strerror(errno));
+                    if (g_conn.subscribers[i].out_head) {
+                        /* FIN raced with a pending reply: let process_out flush it */
+                        g_conn.subscribers[i].close_after_send = true;
+                    } else {
+                    cleanup_subscriber(i);
+                    }
+                    return;
+                }
+            }
+            if (sub->in_pos >= (size_t)sub->expected_msg_len) {
+                sub->in_buffer[sub->expected_msg_len] = '\0';
+                if (evq_push(EV_BINARY_FRAME, i, sd,
+                             (unsigned char *)sub->in_buffer,
+                             sub->expected_msg_len) != 0) {
+                    log_event("WARN", sd, sub->ip_address, sub->port,
+                              "Event queue full, dropping frame (%u bytes)",
+                              sub->expected_msg_len);
+                    free(sub->in_buffer);
+                }
+                sub->in_buffer = NULL;
+                sub->read_state = READ_LEN;
+                sub->in_pos = 0;
+                continue;  /* next frame may already sit in rb */
+            }
+            return;  /* payload incomplete, wait for next select */
+        }
+    }
+}
+
 void run_server(int server_fd) {
-    int new_socket, activity, valread, sd;
+    int new_socket, activity, sd;
     int max_sd;
     struct sockaddr_in address;
     int addrlen = sizeof(address);
@@ -712,559 +1340,8 @@ void run_server(int server_fd) {
             if (g_conn.client_sockets[i] <= 0) continue; 
 
             if (FD_ISSET(sd, &readfds)) {
-                Subscriber *sub = &g_conn.subscribers[i];
-                valread = 0;
 
-                /* STATE: Waiting for message length or text command */
-                if (sub->read_state == READ_LEN) {
-                    if (!sub->in_buffer) {
-                        sub->in_buffer = malloc(1024); 
-                        if (!sub->in_buffer) {
-                            log_event("ERROR", sd, sub->ip_address, sub->port, 
-                                      "CRITICAL: Memory allocation failed for initial buffer (1KB)");
-                            cleanup_subscriber(i); 
-                            continue;
-                        }
-                        sub->in_pos = 0;
-                        sub->in_cap = 1024;
-                    }
-
-                    char peek_byte;
-                    /* PEEK: look at the first byte without removing it from the socket queue */
-                    valread = recv(sd, &peek_byte, 1, MSG_PEEK);
-                    
-                    if (valread > 0) {
-                        unsigned char first_byte = (unsigned char)peek_byte;
-
-                        /* 1. DETECTION OF HTTPS (0x16 = TLS Handshake) */
-                        if (first_byte == 0x16) {
-                            if (verbose) log_event("INFO", sd, sub->ip_address, sub->port, "HTTPS metrics probe detected. Forking to SSL handler.");
-                            pid_t pid = fork();
-                            if (pid < 0) {
-                                log_event("ERROR", sd, sub->ip_address, sub->port, "Fork failed for HTTPS request");
-                                cleanup_subscriber(i);
-                                continue;
-                            }
-                            if (pid == 0) {
-                                /* --- CHILD PROCESS --- */
-                                /* 1. Close the listener and ALL other client sockets to prevent resource leaks */
-                                if (server_fd > 0) close(server_fd); 
-                                for (int j = 0; j < max_clients; j++) {
-                                    if (g_conn.client_sockets[j] > 0 && g_conn.client_sockets[j] != sd) {
-                                        close(g_conn.client_sockets[j]);
-                                    }
-                                }
-                                /* 2. FIX: Correct fcntl logic to restore blocking mode */
-                                int flags = fcntl(sd, F_GETFL, 0);
-                                if (flags != -1) {
-                                    fcntl(sd, F_SETFL, flags & ~O_NONBLOCK);
-                                }
-                                alarm(600);                     /* 10 минут на обработку запроса */
-                                signal(SIGALRM, _exit);
-                                /* 3. Handle the metrics request (blocking OpenSSL call) */
-                                handle_https_metrics_request(sd);
-                                /* 4. Exit child immediately */
-                                _exit(0); 
-                            } else {
-                                /* --- PARENT PROCESS --- */
-                                /* Close our reference to this socket as it's now handled by the child */
-                                close(sd);
-                                g_conn.client_sockets[i] = 0;
-                                if (sub->in_buffer) {
-                                    free(sub->in_buffer);
-                                    sub->in_buffer = NULL;
-                                }
-                                memset(sub, 0, sizeof(Subscriber));
-                                /* Parent stays in select() and handles other events */
-                                continue;
-                            }
-                        }
-
-                        /* 2. GORGONA CORE PROTOCOLS (Binary/Text) */
-                        char byte;
-                        ssize_t n = read(sd, &byte, 1);
-                        if (n <= 0) {
-                            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                                continue;   /* данных пока нет — ждём следующий select */
-                            }
-                            log_event("INFO", sd, sub->ip_address, sub->port,
-                                      "Connection closed while reading frame header (n=%zd errno=%d)",
-                                      n, errno);
-                            cleanup_subscriber(i);
-                            continue;
-                        }
-
-                        /* 3. DETECTION OF PLAIN HTTP (GET ) */
-                        /* Only the first byte of a line may start an HTTP request;
-                         * 'G' inside a command or PSK is regular payload */
-                        if (sub->in_pos == 0 && byte == 'G') {
-                            /* If Prometheus/User comes via plain HTTP, send 403 and close */
-                            const char *reject = "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\n\r\nPlease use HTTPS (Port 7777).\r\n";
-                            send(sd, reject, strlen(reject), 0);
-                            cleanup_subscriber(i);
-                            continue;
-                        }
-
-                        /* 4. PROCESS GORGONA PAYLOAD (L1 DATA) */
-                        /* Text lines have no length prefix, grow the buffer on demand */
-                        if (sub->in_pos >= sub->in_cap) {
-                            if (sub->in_pos >= max_message_size) {
-                                log_event("WARN", sd, sub->ip_address, sub->port, "Text command buffer limit exceeded");
-                                enqueue_text_only(i, "Error: Command too long\n", 25);
-                                sub->close_after_send = true;
-                                continue;
-                            }
-                            size_t new_cap = (sub->in_cap > 0) ? sub->in_cap * 2 : 1024;
-                            if (new_cap > max_message_size) new_cap = max_message_size;
-                            char *grown = realloc(sub->in_buffer, new_cap);
-                            if (!grown) {
-                                log_event("ERROR", sd, sub->ip_address, sub->port,
-                                          "CRITICAL: Memory allocation failed growing text buffer");
-                                cleanup_subscriber(i);
-                                continue;
-                            }
-                            sub->in_buffer = grown;
-                            sub->in_cap = new_cap;
-                        }
-                        sub->in_buffer[sub->in_pos++] = byte;
-                        unsigned char protocol_first_byte = (unsigned char)sub->in_buffer[0];
-                        /* --- BINARY MODE DETECTION --- */
-                        if (protocol_first_byte < 32 && protocol_first_byte != '\n' &&
-                            protocol_first_byte != '\r' && protocol_first_byte != '\t') {
-                            if (sub->in_pos == 1 && sub->auth_state == AUTH_NONE) {
-                                log_event("DEBUG", sd, sub->ip_address, sub->port,
-                                          "Client identified: Gorgona Binary Protocol");
-                                sub->auth_state = 99;
-                            }
-                            /*
-                             * Дочитываем оставшиеся байты 4-байтного length prefix.
-                             * Первый байт уже лежит в in_buffer[0] (in_pos == 1..4).
-                             * Сокет non-blocking: EAGAIN → ждём следующий select.
-                             */
-                            while (sub->in_pos < 4) {
-                                ssize_t r = read(sd, sub->in_buffer + sub->in_pos,
-                                                 (size_t)(4 - sub->in_pos));
-                                if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                                    break; /* length ещё не полный — выйдем и вернёмся */
-                                }
-                                if (r <= 0) {
-                                    log_event("INFO", sd, sub->ip_address, sub->port,
-                                              "Disconnect while reading binary length prefix (n=%zd errno=%d)",
-                                              r, (r < 0) ? errno : 0);
-                                    cleanup_subscriber(i);
-                                    /* Leave the inner loop; the in_pos<4 check below
-                                     * returns control to the per-client loop */
-                                    break;
-                                }
-                                sub->in_pos += (int)r;
-                            }
-                            if (sub->in_pos < 4) {
-                                continue; /* ждём остальные байты length на следующем select */
-                            }
-                            /* Ровно 4 байта length собраны */
-                            {
-                                uint32_t temp_len;
-                                memcpy(&temp_len, sub->in_buffer, 4);
-                                temp_len = ntohl(temp_len);
-                                log_event("DEBUG", sd, sub->ip_address, sub->port,
-                                          "Binary Frame: temp_len=%u bytes (%.2f MB), max_limit=%zu bytes (%.2f MB)",
-                                          temp_len, temp_len / (1024.0 * 1024.0),
-                                          max_message_size, max_message_size / (1024.0 * 1024.0));
-                                if (temp_len > max_message_size || temp_len == 0) {
-                                    log_event("WARN", sd, sub->ip_address, sub->port,
-                                              "Rejected message: size %u (%.2f MB) exceeds max_message_size %zu (%.2f MB)",
-                                              temp_len, temp_len / (1024.0 * 1024.0),
-                                              max_message_size, max_message_size / (1024.0 * 1024.0));
-                                    char err_size[256];
-                                    int l = snprintf(err_size, sizeof(err_size),
-                                                     "Error: Message size (%u) exceeds limit (%zu bytes).\n",
-                                                     temp_len, max_message_size);
-                                    enqueue_message(i, err_size, l);
-                                    sub->close_after_send = true;
-                                    sub->in_pos = 0;
-                                    if (sub->in_buffer) {
-                                        free(sub->in_buffer);
-                                        sub->in_buffer = NULL;
-                                    }
-                                    /* Клиент сразу увидит обрыв, а не «тихое» забивание окна */
-                                    shutdown(sd, SHUT_RD);
-                                    continue;
-                                }
-                                sub->expected_msg_len = temp_len;
-                                char *new_binary_buf = malloc((size_t)sub->expected_msg_len + 1);
-                                if (new_binary_buf) {
-                                    free(sub->in_buffer);
-                                    sub->in_buffer = new_binary_buf;
-                                    sub->in_cap = (size_t)sub->expected_msg_len + 1;
-                                    sub->in_pos = 0;
-                                    sub->read_state = READ_MSG;
-                                } else {
-                                    log_event("ERROR", sd, sub->ip_address, sub->port,
-                                              "CRITICAL: Memory allocation failed for payload (%u bytes)",
-                                              temp_len);
-                                    cleanup_subscriber(i);
-                                    continue;
-                                }
-                            }
-                        } 
-                        /* --- TEXT MODE DETECTION --- */
-                        else if (protocol_first_byte >= 32 || protocol_first_byte == '\n' || protocol_first_byte == '\r' || protocol_first_byte == '\t') {
-                            if (sub->in_pos == 1 && sub->auth_state == AUTH_NONE && byte != 'G') { 
-                                log_event("INFO", sd, sub->ip_address, sub->port, "Client identified: Gorgona Text/Interactive");
-                                sub->auth_state = 99;
-                            }
-                            if (byte == '\r') {
-                                sub->in_pos--; /* Ignore carriage returns */
-                                continue;
-                            }
-                            if (byte == '\n') {
-                                sub->in_buffer[sub->in_pos] = '\0';
-                                trim_string(sub->in_buffer);
-
-                                if (strlen(sub->in_buffer) > 0) {
-                                    log_event("DEBUG", sd, sub->ip_address, sub->port, "Text command received: %s", sub->in_buffer);
-
-                                    /* Command Handlers (info, help, status...) */
-                                    if (strcmp(sub->in_buffer, "help") == 0) {
-                                        const char *h_msg = "--- Gorgona Node Help ---\nCommands: help, info, status <psk>\n";
-                                        enqueue_text_only(i, h_msg, strlen(h_msg));
-                                        sub->close_after_send = true;
-                                    } 
-                                    /* COMMAND: info / ? - Node identification and uptime (no version disclosure) */
-                                    else if (strcmp(sub->in_buffer, "info") == 0 || strcmp(sub->in_buffer, "?") == 0) {
-                                        time_t now = time(NULL);
-                                        double uptime_sec = difftime(now, server_start_time);
-                                        int d = (int)(uptime_sec / 86400);
-                                        int h = (int)((uptime_sec / 3600) - (d * 24));
-                                        int m = (int)((uptime_sec / 60) - (d * 1440) - (h * 60));
-
-                                        char info_msg[256];
-                                        int info_len = snprintf(info_msg, sizeof(info_msg),
-                                            "Gorgona Node | Uptime: %dd %dh %dm\nGoodbye Sir.\n", d, h, m);
-                                        enqueue_text_only(i, info_msg, info_len);
-                                        sub->close_after_send = true;
-                                    } 
-                                    /* COMMAND: status <psk> - Authenticated diagnostic report */
-                                    else if (strncmp(sub->in_buffer, "status", 6) == 0) {
-                                        char *provided_psk = sub->in_buffer + 6;
-                                        while (*provided_psk == ' ') provided_psk++; 
-
-                                        if (provided_psk[0] == '\0' || strcmp(provided_psk, sync_psk) != 0) {
-                                            log_event("WARN", sd, sub->ip_address, sub->port, "Unauthorized status request");
-                                            enqueue_text_only(i, "Error: Unauthorized\n", 19);
-                                        } else {
-                                            /* 1. Предварительная очистка базы по логическому времени Pulse */
-                                            run_global_maintenance();
-
-                                            char status_msg[4096];
-                                            int pos = 0; 
-//                                          time_t now = time(NULL);
-                                            time_t logical_now = get_cluster_logical_time();
-
-                                            /* Получаем IP и порт сервера */
-                                            struct sockaddr_in node_addr;
-                                            socklen_t node_addr_len = sizeof(node_addr);
-                                            char node_ip[INET_ADDRSTRLEN] = "0.0.0.0";
-                                            int node_port = 0;
-                                            if (getsockname(sd, (struct sockaddr *)&node_addr, &node_addr_len) == 0) {
-                                                inet_ntop(AF_INET, &node_addr.sin_addr, node_ip, sizeof(node_ip));
-                                                node_port = ntohs(node_addr.sin_port);
-                                            }
-
-                                            /* 2. Метрики соединений */
-                                            int active_clients = 0;
-                                            int authenticated_peers = 0;
-                                            for (int j = 0; j < max_clients; j++) {
-                                                if (g_conn.client_sockets[j] > 0) {
-                                                    if (g_conn.subscribers[j].auth_state == AUTH_OK) {
-                                                        if (g_conn.subscribers[j].type == SUB_TYPE_PEER) authenticated_peers++;
-                                                        else active_clients++;
-                                                    }
-                                                }
-                                            }
-
-                                            /* 3. Расчет метрик хранилища по живой памяти */
-                                            int live_alerts = 0;
-                                            int total_waste = 0;
-                                            size_t total_bytes = 0;
-                                            time_t oldest_ts = 0;
-                                            /* Debug counters */
-                                            int dbg_active = 0;
-                                            int dbg_expired_active = 0;
-                                            int dbg_tombstone_active = 0;
-                                            int dbg_locked = 0;          /* unlock_at > now */
-                                            int dbg_normal_live = 0;
-                                            for (int r = 0; r < g_storage.recipient_count; r++) {
-                                                Recipient *rec = &g_storage.recipients[r];
-                                                total_waste += rec->waste_count;
-                                                total_bytes += rec->used_size;
-                                                for (int a = 0; a < rec->count; a++) {
-                                                    Alert *al = &rec->alerts[a];
-                                                    if (!al->active)
-                                                        continue;
-                                                    dbg_active++;
-                                                    /* Просроченные, но ещё active */
-                                                    if (al->expire_at != 0 && al->expire_at <= logical_now) {
-                                                        dbg_expired_active++;
-                                                        continue;
-                                                    }
-                                                    /* Tombstone detection (plaintext после decode в storage_add_alert) */
-                                                    bool is_tomb = false;
-                                                    if (al->text && al->text_len >= 10) {
-                                                        if (strncmp((char*)al->text, "TOMBSTONE|", 10) == 0)
-                                                            is_tomb = true;
-                                                        /* на всякий случай — если вдруг лежит base64 */
-                                                        else if (al->text_len >= 14 && memcmp(al->text, "VE9NQlNUT05FfA", 14) == 0)
-                                                            is_tomb = true;
-                                                    }
-                                                    if (is_tomb) {
-                                                        dbg_tombstone_active++;
-                                                        continue;
-                                                    }
-                                                    /* Locked (ещё не unlock) */
-                                                    if (al->unlock_at > logical_now) {
-                                                        dbg_locked++;
-                                                        /* по желанию можно не считать их в live, как в режиме LIVE клиента */
-                                                        /* continue; не считаем в live_alerts */
-                                                    }
-                                                    live_alerts++;
-                                                    dbg_normal_live++;
-                                                    if (oldest_ts == 0 || al->create_at < oldest_ts)
-                                                        oldest_ts = al->create_at;
-                                                }
-                                            }
-                                            /* Один раз за status — пишем разбивку */
-                                            log_event("DEBUG", -1, NULL, 0,
-                                                      "[STATUS] live_alerts breakdown: total_active=%d, expired_active=%d, "
-                                                      "tombstone_active=%d, locked=%d, normal_live=%d → reported_live=%d",
-                                                      dbg_active, dbg_expired_active, dbg_tombstone_active,
-                                                      dbg_locked, dbg_normal_live, live_alerts);
-                                            /* Per-recipient breakdown (только если log_level debug) */
-                                            if (log_level[0] == 'd' || log_level[0] == 'D') {
-                                                for (int r = 0; r < g_storage.recipient_count; r++) {
-                                                    Recipient *rec = &g_storage.recipients[r];
-                                                    int rec_live = 0;
-                                                    int rec_tomb = 0;
-                                                    int rec_active = 0;
-
-                                                    for (int a = 0; a < rec->count; a++) {
-                                                        Alert *al = &rec->alerts[a];
-                                                        if (!al->active) continue;
-                                                        rec_active++;
-
-                                                        bool is_tomb = (al->text && al->text_len >= 10 &&
-                                                                        strncmp((char*)al->text, "TOMBSTONE|", 10) == 0);
-                                                        if (is_tomb) {
-                                                            rec_tomb++;
-                                                            continue;
-                                                        }
-                                                        if (al->expire_at != 0 && al->expire_at <= logical_now)
-                                                            continue;
-
-                                                        rec_live++;
-                                                    }
-
-                                                    char *h_b64 = base64_encode(rec->hash, PUBKEY_HASH_LEN);
-                                                    log_event("DEBUG", -1, NULL, 0,
-                                                              "[STATUS] rec[%d] %s: count=%d active=%d tomb=%d live=%d last_id=%" PRIu64,
-                                                              r, h_b64 ? h_b64 : "?", rec->count, rec_active, rec_tomb, rec_live,
-                                                              rec->count > 0 ? rec->alerts[rec->count-1].id : 0);
-                                                    if (h_b64) free(h_b64);
-                                                }
-}
-
-                                            /* 4. Formatting of Time Stamps (Cluster Pulse Time) */
-                                            uint64_t current_max_id = get_max_alert_id();
-                                            char pulse_time_str[32] = "N/A";
-                                            char oldest_time_str[32] = "N/A";
-                                            struct tm tm_res;
-
-                                            if (current_max_id > 0) {
-                                                time_t pulse_t = snowflake_to_timestamp(current_max_id);
-                                                if (gmtime_r(&pulse_t, &tm_res)) strftime(pulse_time_str, 32, "%Y-%m-%d %H:%M:%S", &tm_res);
-                                            }
-                                            if (oldest_ts > 0) {
-                                                if (gmtime_r(&oldest_ts, &tm_res)) strftime(oldest_time_str, 32, "%Y-%m-%d %H:%M:%S", &tm_res);
-                                            }
-
-                                            double uptime_sec = difftime(logical_now, server_start_time);
-                                            int ud = (int)(uptime_sec/86400), uh = (int)(uptime_sec/3600)%24, um = (int)(uptime_sec/60)%60;
-
-                                            /* 5. Финальная сборка в вашем оригинальном формате */
-                                            pos += snprintf(status_msg + pos, sizeof(status_msg) - pos,
-                                                "--- Gorgona Node [%s %d] Detailed Status ---\n" 
-                                                "Version: %s\n"
-                                                "Uptime: %dd %dh %dm\n"
-                                                "Connections:\n"
-                                                "  - Active Clients: %d / %d\n"
-                                                "  - Authenticated Peers: %d / %d (connected)\n"
-                                                "Storage Metrics:\n"
-                                                "  - DB Storage Mode: %s\n"
-                                                "  - Unique Recipients (Keys): %d\n"
-                                                "  - Active Alerts (Live): %d\n"
-                                                "  - Cluster Pulse (MaxID): %" PRIu64 "\n"
-                                                "  - Database Size: %.2f MB\n"
-                                                "  - Disk Waste (Awaiting Vacuum): %d\n"
-                                                "  - Vacuum Threshold: %d%%\n"
-                                                "  - Vacuum CHeck Interval: %d sec\n"
-                                                "  - History Starts From:  [%s UTC]\n"
-                                                "  - Last Data Ingest:     [%s UTC]\n"
-                                                "Operational Configuration:\n"
-                                                "  - Max Alerts per Key: %d\n"
-                                                "  - Max Alert TTL: %d seconds (%.1f days)\n"
-                                                "  - Max Message Size: %zu MB\n"
-                                                "  - Logging Level: %s\n",
-                                                node_ip, node_port, VERSION, ud, uh, um,
-                                                active_clients, max_clients,
-                                                authenticated_peers, g_mesh.remote_peer_count,
-                                                use_disk_db ? "Persistent (Disk)" : "Ephemeral (Memory)",
-                                                g_storage.recipient_count, live_alerts, current_max_id,
-                                                (double)total_bytes / (1024 * 1024), total_waste, vacuum_threshold, vacuum_check_interval,
-                                                oldest_time_str, pulse_time_str,
-                                                max_alerts, max_alert_ttl, (double)max_alert_ttl / 86400.0,
-                                                (size_t)(max_message_size / (1024 * 1024)), log_level
-                                            );
-
-                                            /* 6. Секция L2 Топологии */
-                                            mesh_recalculate_scores();
-                                            int *sorted_idx = mesh_get_sorted_indices();
-                                            pos += snprintf(status_msg + pos, sizeof(status_msg) - pos, 
-                                                            "--- L2 Cluster Topology (Known nodes: %d) ---\n", cluster_node_count);
-
-                                            if (sorted_idx) {
-                                                for (int k = 0; k < cluster_node_count && pos < (int)sizeof(status_msg) - 256; k++) {
-                                                    int n = sorted_idx[k];
-                                                    MeshNode *node = &cluster_nodes[n];
-                                                    char display_addr[1024];
-                                                    if (node->resolved_ip[0] != '\0' && strcmp(node->addr, node->resolved_ip) != 0) {
-                                                        snprintf(display_addr, sizeof(display_addr), "%.500s (%.500s)", node->addr, node->resolved_ip); 
-                                                    } else {
-                                                        snprintf(display_addr, sizeof(display_addr), "%.1023s", node->addr); 
-                                                    }
-                                                    const char *state_str;
-                                                    if (node->status == PEER_STATUS_AUTHENTICATED) {
-                                                        state_str = "UP";
-                                                    } else if (node->is_seed) {
-                                                        state_str = "WAIT";          /* offline seed — не DEAD */
-                                                    } else {
-                                                        state_str = "DEAD";
-                                                    }
-
-                                                    pos += snprintf(status_msg + pos, sizeof(status_msg) - pos,
-                                                        "  [%-40s:%-5d] Score: %.2f | RTT: %6.1f ms | Spd: %6.1f KB/s | %s [%s]\n",
-                                                        display_addr, node->port, node->metrics.gorgona_score,
-                                                        node->metrics.last_rtt, node->metrics.rolling_avg_speed / 1024.0,
-                                                        node->is_seed ? "SEED" : (node->is_cached ? "CACHE" : "PEX "),
-                                                        state_str);
-                                                }
-                                                free(sorted_idx);
-                                            }
-                                            pos += snprintf(status_msg + pos, sizeof(status_msg) - pos, 
-                                                            "-----------------------------------------------------\n");
-                                            enqueue_text_only(i, status_msg, pos);
-                                        }
-                                        sub->close_after_send = true;
-                                    }
-                                    /* COMMAND: sync <psk> - Trigger immediate Mesh Anti-Entropy Sync */
-                                    else if (strncmp(sub->in_buffer, "sync", 4) == 0) {
-                                        char *provided_psk = sub->in_buffer + 4;
-                                        while (*provided_psk == ' ') provided_psk++; 
-                                        if (provided_psk[0] == '\0' || strcmp(provided_psk, sync_psk) != 0) {
-                                            log_event("WARN", sd, sub->ip_address, sub->port, "Unauthorized sync request");
-                                            enqueue_text_only(i, "Error: Unauthorized\n", 19);
-                                        } else {
-                                            int triggered = 0;
-                                            /* Reset the lock flags and force a sync with all peers */
-                                            chain_sync_in_progress = false;
-                                            chain_sync_owner_fd = -1;
-                                            for (int p = 0; p < max_clients; p++) {
-                                                if (g_conn.client_sockets[p] > 0 && 
-                                                    g_conn.subscribers[p].type == SUB_TYPE_PEER && 
-                                                    g_conn.subscribers[p].auth_state == AUTH_OK) {
-                                                    mesh_request_chain_sync(p);
-                                                    triggered++;
-                                                }
-                                            }
-                                            char sync_resp[128];
-                                            int r_len = snprintf(sync_resp, sizeof(sync_resp), 
-                                                "OK: Chain audit and synchronization triggered across %d peers\n", triggered);
-                                            enqueue_text_only(i, sync_resp, r_len);
-                                        }
-                                        sub->close_after_send = true;
-                                    }
-                                    /* Handle unknown text commands */
-                                    else {
-                                        log_event("WARN", sd, sub->ip_address, sub->port, "Unknown text command: %s", sub->in_buffer);
-                                        enqueue_text_only(i, "Error: Unknown command. Type 'help' for options.\n", 50);
-                                        sub->close_after_send = true;
-                                    }
-                                }
-                                sub->in_pos = 0;
-                                continue;
-                            }
-                            /* Prevent text buffer overflow and DoS attempts via long strings */
-                            if (sub->in_pos >= max_message_size) {
-                                log_event("WARN", sd, sub->ip_address, sub->port, "Text command buffer limit exceeded");
-                                enqueue_text_only(i, "Error: Command too long\n", 25);
-                                sub->close_after_send = true;
-                                sub->in_pos = 0;
-                            }
-                        }
-                    } else if (valread == 0) {
-                        /* Connection closed by client while idle */
-                        if (sub->node_ptr && sub->node_ptr->port > 0) {
-                            sub->port = sub->node_ptr->port;
-                        } 
-                        if (sub->type == SUB_TYPE_PEER && sub->auth_state == AUTH_OK) {
-                            log_event("INFO", sd, sub->ip_address, sub->port, "Peer disconnected");
-                        } else if (verbose) {
-                            log_event("DEBUG", sd, sub->ip_address, sub->port, "Client disconnected");
-                        } 
-                        cleanup_subscriber(i); 
-                        if (sub->in_buffer) free(sub->in_buffer);
-                        sub->in_buffer = NULL; sub->in_pos = 0;
-                        continue;
-                    } else {
-                        if (errno != EAGAIN && errno != EWOULDBLOCK) {
-                            log_event("ERROR", sd, sub->ip_address, sub->port, "Read error: %s", strerror(errno));
-                            cleanup_subscriber(i); 
-                        }
-                    }
-                } 
-                /* STATE: Reading the actual binary message body */
-                else if (sub->read_state == READ_MSG) {
-                    valread = read(sd, sub->in_buffer + sub->in_pos, sub->expected_msg_len - sub->in_pos);
-                    if (valread > 0) {
-                        sub->in_pos += valread;
-                        if (sub->in_pos == sub->expected_msg_len) {
-                            sub->in_buffer[sub->expected_msg_len] = '\0';
-                            /* Hand the frame to the core through the event queue;
-                             * on success the queue owns the buffer. */
-                            if (evq_push(EV_BINARY_FRAME, i, sd,
-                                         (unsigned char *)sub->in_buffer,
-                                         sub->expected_msg_len) != 0) {
-                                log_event("WARN", sd, sub->ip_address, sub->port,
-                                          "Event queue full, dropping frame (%u bytes)",
-                                          sub->expected_msg_len);
-                                free(sub->in_buffer);
-                            }
-                            sub->in_buffer = NULL;
-                            sub->read_state = READ_LEN;
-                            sub->in_pos = 0;
-                        }
-                    } else if (valread == 0) {
-                        log_event("INFO", sd, sub->ip_address, sub->port, "Disconnected during payload transmission");
-                        cleanup_subscriber(i); 
-                        if (sub->in_buffer) free(sub->in_buffer);
-                        sub->in_buffer = NULL; sub->in_pos = 0;
-                        continue;
-                    } else {
-                        if (errno != EAGAIN && errno != EWOULDBLOCK) {
-                            log_event("ERROR", sd, sub->ip_address, sub->port, "Payload read error: %s", strerror(errno));
-                            cleanup_subscriber(i); 
-                        }
-                    }
-                }
+                process_client_input(i, sd, server_fd);
             }
         }
 

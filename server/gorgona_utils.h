@@ -76,11 +76,16 @@ typedef struct {
     uint64_t last_repl_id; /* The last ID that this peer confirmed */
     OutBuffer *out_head;
     OutBuffer *out_tail;
-    enum { READ_LEN, READ_MSG } read_state;
+        enum { READ_LEN, READ_MSG } read_state;
     uint32_t expected_msg_len;
     char *in_buffer;
     size_t in_pos;
     size_t in_cap;          /* allocated size of in_buffer */
+    /* Raw socket read buffer (RBUF_CAP), lazily allocated: one recv per
+     * refill, frames and lines are parsed from memory back-to-back. */
+    unsigned char *rb;
+    size_t rb_len;
+    size_t rb_pos;
     bool close_after_send;
     struct MeshNode *node_ptr;
 } Subscriber;
