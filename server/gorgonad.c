@@ -267,7 +267,7 @@ void print_server_help(const char *program_name)
     help_kv("port",                     "<port>",           "# listen port (default: 5555, requires restart)");
     help_kv("max_alerts",               "<number>",         "# max alerts stored per key (reloadable)");
     help_kv("max_alert_ttl",            "<sec>",            "# lifetime in sec, e.g. 7776000=90d (default: 30d, reloadable)");
-    help_kv("max_clients",              "<number>",         "# concurrent TCP connections; decrease closes excess (reloadable)");
+    help_kv("max_clients",              "<number>",         "# connection slot ceiling, slots grow on demand (reloadable)");
     help_kv("max_log_size",             "<MB>",             "# log rotation size in MB (reloadable)");
     help_kv("log_level",                "<level>",          "# \"info\", \"error\" or \"debug\" (reloadable)");
     help_kv("max_message_size",         "<MB>",             "# max inbound message size in MB (reloadable)");
