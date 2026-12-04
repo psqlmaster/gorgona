@@ -145,16 +145,21 @@ extern int sync_interval;
 void trim_string(char *str);
 void format_time(time_t timestamp, char *buffer, size_t buffer_size);
 void free_alert(Alert *alert);
-Recipient *find_recipient(const unsigned char *hash);
+/* Read-only chain accessor for code outside this module; mutations go
+ * through storage_add_alert/storage_revoke_victim only. */
+const Recipient *storage_find_chain(const unsigned char *hash);
+int storage_revoke_victim(const unsigned char *pubkey_hash, uint64_t victim_id);
+/* Drop the whole local chain (used before full-sync download from a donor). */
+void storage_reset_chain(const unsigned char *pubkey_hash);
 Recipient *add_recipient(const unsigned char *hash);
 void clean_expired_alerts(Recipient *rec);
 void remove_oldest_alert(Recipient *rec);
-int add_alert(const unsigned char *pubkey_hash, time_t unlock_at, time_t expire_at,
+int storage_add_alert(const unsigned char *pubkey_hash, time_t unlock_at, time_t expire_at,
               char *base64_text, char *base64_encrypted_key, char *base64_iv, char *base64_tag,
               int client_fd, uint64_t forced_id, time_t forced_create_at, int is_active,
               uint64_t remote_prev_hash, uint64_t remote_curr_hash);
 void notify_subscribers(const unsigned char *pubkey_hash, Alert *new_alert);
-void send_current_alerts(int sub_index, int mode, const char *single_hash_b64, int count);
+void storage_snapshot_for_sub(int sub_index, int mode, const char *single_hash_b64, int count);
 void rotate_log(void);
 void run_server(int server_fd);
 

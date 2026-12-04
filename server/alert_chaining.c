@@ -45,7 +45,7 @@ uint64_t alert_chain_compute_link(uint64_t id, uint64_t prev_h, uint64_t cont_h)
 }
 
 /*
- * Главная функция > заменяет весь inline-блок хеширования в add_alert().
+ * Главная функция > заменяет весь inline-блок хеширования в storage_add_alert().
  * Поддерживает Chain Healing и условный re-chaining.
  *
  * ОПТИМИЗАЦИЯ: использует бинарный поиск find_insert_position() из gorgona_utils.c

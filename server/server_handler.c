@@ -1007,7 +1007,7 @@ void run_server(int server_fd) {
                                                         dbg_expired_active++;
                                                         continue;
                                                     }
-                                                    /* Tombstone detection (plaintext после decode в add_alert) */
+                                                    /* Tombstone detection (plaintext после decode в storage_add_alert) */
                                                     bool is_tomb = false;
                                                     if (al->text && al->text_len >= 10) {
                                                         if (strncmp((char*)al->text, "TOMBSTONE|", 10) == 0)
