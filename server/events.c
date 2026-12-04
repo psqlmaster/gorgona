@@ -93,10 +93,17 @@ void evq_discard(void) {
     }
 }
 
+/* A slot may have been closed and reused by a new connection between
+ * framing and dispatch; the recorded fd is the generation check. */
+static bool ev_still_valid(const Ev *e) {
+    return e->slot >= 0 && e->slot < max_clients &&
+           g_conn.client_sockets[e->slot] == e->fd;
+}
+
 void evq_run_all(void) {
     Ev e;
     while (evq_pop(&e, false)) {
-        if (e.kind == EV_BINARY_FRAME) {
+        if (e.kind == EV_BINARY_FRAME && ev_still_valid(&e)) {
             handle_command(e.slot, (char *)e.data);
         }
         free(e.data);
@@ -124,8 +131,8 @@ void *core_worker(void *arg) {
         Ev e;
         if (!evq_pop(&e, true)) return NULL;   /* stopped */
         if (e.kind == EV_BINARY_FRAME) {
-            if (core_dispatch) core_dispatch(e.slot, (char *)e.data);
-            else handle_command(e.slot, (char *)e.data);
+            if (core_dispatch) core_dispatch(e.slot, e.fd, (char *)e.data);
+            else if (ev_still_valid(&e)) handle_command(e.slot, (char *)e.data);
         }
         free(e.data);
     }

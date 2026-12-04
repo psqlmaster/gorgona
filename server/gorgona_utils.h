@@ -89,6 +89,8 @@ typedef struct {
     /* Assembled frame kept in in_buffer while the event queue is full
      * (backpressure: we stop consuming from this socket, never drop). */
     bool frame_pending;
+    /* Last event mask registered with epoll for this fd (interest cache). */
+    uint32_t ep_events;
     bool close_after_send;
     struct MeshNode *node_ptr;
 } Subscriber;

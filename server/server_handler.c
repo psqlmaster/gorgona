@@ -9,6 +9,7 @@
 #include "gorgona_utils.h"
 #include <pthread.h>
 #include <sys/eventfd.h>
+#include <sys/epoll.h>
 #include "alert_chaining.h"
 #include "admin_mesh.h" 
 #include "snowflake.h"
@@ -100,9 +101,11 @@ static void core_wake_conn_if_needed(void) {
     }
 }
 
-static void core_dispatch_locked(int slot, char *data) {
+static void core_dispatch_locked(int slot, int fd, char *data) {
     SRV_LOCK();
-    handle_command(slot, data);
+    /* Generation check under the lock: the slot may have been recycled. */
+    if (slot >= 0 && slot < max_clients && g_conn.client_sockets[slot] == fd)
+        handle_command(slot, data);
     SRV_UNLOCK();
 }
 
@@ -1099,12 +1102,14 @@ static void process_client_input(int i, int sd, int server_fd) {
 }
 
 void run_server(int server_fd) {
-    int new_socket, activity, sd;
-    int max_sd;
+    int new_socket, sd;
     struct sockaddr_in address;
     int addrlen = sizeof(address);
-    fd_set readfds;
-    fd_set writefds;
+    /* epoll reactor (level-triggered): interest list is maintained via
+     * EPOLL_CTL_MOD only when a slot's want-set changes, not rebuilt
+     * every iteration. */
+    static int g_epfd = -1;
+    struct epoll_event evs[512];
 
     snowflake_init();
 
@@ -1120,6 +1125,22 @@ void run_server(int server_fd) {
 
     if (server_start_time == 0) {
         server_start_time = time(NULL);
+    }
+
+    /* The accept drain loop needs a non-blocking listen socket. */
+    int sflags = fcntl(server_fd, F_GETFL, 0);
+    if (sflags != -1) fcntl(server_fd, F_SETFL, sflags | O_NONBLOCK);
+
+    g_epfd = epoll_create1(EPOLL_CLOEXEC);
+    if (g_epfd < 0) {
+        log_event("ERROR", -1, NULL, 0, "CRITICAL: epoll_create1 failed: %s", strerror(errno));
+        return;
+    }
+    struct epoll_event lev = { .events = EPOLLIN, .data.fd = server_fd };
+    epoll_ctl(g_epfd, EPOLL_CTL_ADD, server_fd, &lev);
+    if (g_wake_fd >= 0) {
+        struct epoll_event wev = { .events = EPOLLIN, .data.fd = g_wake_fd };
+        epoll_ctl(g_epfd, EPOLL_CTL_ADD, g_wake_fd, &wev);
     }
 
     while (1) {
@@ -1257,41 +1278,16 @@ void run_server(int server_fd) {
         }
 
         SRV_LOCK();
-        FD_ZERO(&readfds);
-        FD_ZERO(&writefds);
-        FD_SET(server_fd, &readfds);
-        max_sd = server_fd;
-        if (g_wake_fd >= 0) {
-            FD_SET(g_wake_fd, &readfds);
-            if (g_wake_fd > max_sd) max_sd = g_wake_fd;
-        }
-        for (int i = 0; i < max_clients; i++) {
-            sd = g_conn.client_sockets[i];
-            if (sd > 0) {
-                if (!g_conn.subscribers[i].close_after_send) {
-                    FD_SET(sd, &readfds);
-                }
-                if (has_pending_data(i)) {
-                    FD_SET(sd, &writefds);
-                }
-                if (sd > max_sd) max_sd = sd;
-            }
-        }
+
         /* Dynamic timeout calculation */
-//        time_t now = time(NULL);
         time_t logical_now = get_cluster_logical_time();
         static time_t last_maintenance = 0;
-        /* When the program is first launched, we set the time of the last check to the current time */
         if (last_maintenance == 0) last_maintenance = logical_now;
-        /* Calculate the time remaining until the next synchronization */
         int elapsed = (int)(logical_now - last_maintenance);
         int seconds_to_next_sync = sync_interval - elapsed;
         if (seconds_to_next_sync < 0) seconds_to_next_sync = 0;
-        struct timeval timeout;
-        /* Optimal interval: wait no more than 5 seconds to quickly detect 
-           new connections and status changes, or less if the server is already nearby. */
-        timeout.tv_sec = (seconds_to_next_sync > 5) ? 5 : seconds_to_next_sync;
-        timeout.tv_usec = 0;
+        int timeout_ms = (seconds_to_next_sync > 5 ? 5 : seconds_to_next_sync) * 1000;
+
         /* Attempt to connect to peers (non-blocking) */
         uint64_t t_peers = metrics_now_us();
         try_connect_peers();
@@ -1299,35 +1295,40 @@ void run_server(int server_fd) {
 
         /* Paused frames (queue backpressure) need a quick retry tick. */
         for (int i = 0; i < max_clients; i++) {
-            if (g_conn.subscribers[i].frame_pending) {
-                timeout.tv_sec = 0;
-                timeout.tv_usec = 10000;
-                break;
+            if (g_conn.subscribers[i].frame_pending) { timeout_ms = 10; break; }
+        }
+
+        /* Sync the interest list: EPOLLOUT only while output is pending,
+         * EPOLLIN dropped once close_after_send is set. */
+        for (int i = 0; i < max_clients; i++) {
+            sd = g_conn.client_sockets[i];
+            if (sd <= 0) continue;
+            Subscriber *s = &g_conn.subscribers[i];
+            uint32_t want = s->close_after_send ? 0 : EPOLLIN;
+            if (has_pending_data(i)) want |= EPOLLOUT;
+            if (want != s->ep_events) {
+                struct epoll_event cev = { .events = want, .data.fd = sd };
+                int rc = epoll_ctl(g_epfd, EPOLL_CTL_MOD, sd, &cev);
+                /* Outbound peer sockets are created outside accept; register
+                 * them lazily on their first interest change. */
+                if (rc != 0 && errno == ENOENT)
+                    rc = epoll_ctl(g_epfd, EPOLL_CTL_ADD, sd, &cev);
+                if (rc == 0)
+                    s->ep_events = want;
             }
         }
         SRV_UNLOCK();
-        /* Waiting for activity on the sockets or for a timeout */
-        activity = select(max_sd + 1, &readfds, &writefds, NULL, &timeout);  
+
+        int n_evs = epoll_wait(g_epfd, evs, 512, timeout_ms);
         SRV_LOCK();
-        if (activity < 0) {
+        if (n_evs < 0) {
             SRV_UNLOCK();
-            if (errno == EINTR || errno == EBADF) {
-                /* A signal to reload the configuration has been received; we're going back to the beginning of the `while(1)` loop, where the `reload` block will execute. */
-                continue; 
-            }
-            /* If this is a real socket error, log it */
-            log_event("ERROR", -1, NULL, 0, "Select error: %s", strerror(errno));
+            if (errno == EINTR) continue;
+            log_event("ERROR", -1, NULL, 0, "epoll_wait error: %s", strerror(errno));
             continue;
         }
 
-        /* Drain the core->conn wake pipe (queued replies to flush). */
-        if (g_wake_fd >= 0 && FD_ISSET(g_wake_fd, &readfds)) {
-            uint64_t drains;
-            while (read(g_wake_fd, &drains, sizeof(drains)) == sizeof(drains)) {}
-        }
-
         /* Checking the timeout and service */
-//        now = time(NULL);
         if ((logical_now - last_maintenance) >= sync_interval) {
             uint64_t t_maint = metrics_now_us();
             run_global_maintenance();
@@ -1338,104 +1339,106 @@ void run_server(int server_fd) {
         /* --- УМНЫЙ ФОНОВЫЙ ВАКУУМ --- */
         static time_t last_vacuum_check = 0;
         if (last_vacuum_check == 0) last_vacuum_check = logical_now;
-
         if ((logical_now - last_vacuum_check) >= vacuum_check_interval) {
             if (use_disk_db && g_storage.recipients && g_storage.recipient_count > 0) {
                 uint64_t t_vac = metrics_now_us();
                 alert_db_background_vacuum();
                 metrics_record(NULL, &m_vacuum_us_total, &m_vacuum_us_max, metrics_now_us() - t_vac);
             }
-            last_vacuum_check = logical_now; // Сбрасываем таймер независимо от того, был ли запущен вакуум
+            last_vacuum_check = logical_now;
         }
 
-        if (activity == 0) {
-            SRV_UNLOCK();
-            continue;   // idle timeout — нечего обрабатывать
+        /* Drain the core->conn wake pipe (queued replies to flush). */
+        for (int k = 0; k < n_evs; k++) {
+            if (g_wake_fd >= 0 && evs[k].data.fd == g_wake_fd) {
+                uint64_t drains;
+                while (read(g_wake_fd, &drains, sizeof(drains)) == sizeof(drains)) {}
+            }
         }
-        /* иначе activity > 0 — идём обрабатывать readfds/writefds */
 
-        /* Handle new incoming connection */
-        if (FD_ISSET(server_fd, &readfds)) {
-            if ((new_socket = accept(server_fd, (struct sockaddr *)&address, (socklen_t*)&addrlen)) < 0) {
-                log_event("ERROR", -1, NULL, 0, "Accept failed: %s", strerror(errno));
-                SRV_UNLOCK();
-                continue;
-            }
-
-            int flags = fcntl(new_socket, F_GETFL, 0);
-            if (flags == -1 || fcntl(new_socket, F_SETFL, flags | O_NONBLOCK) == -1) {
-                log_event("ERROR", new_socket, inet_ntoa(address.sin_addr), ntohs(address.sin_port), "fcntl O_NONBLOCK failed");
-                close(new_socket);
-                SRV_UNLOCK();
-                continue;
-            }
-
-            int i;
-            for (i = 0; i < max_clients; i++) {
-                if (g_conn.client_sockets[i] == 0) {
-                    g_conn.client_sockets[i] = new_socket;
-                    g_conn.subscribers[i].sock = new_socket;
-                    
-                    inet_ntop(AF_INET, &address.sin_addr, g_conn.subscribers[i].ip_address, INET_ADDRSTRLEN); 
-
-                    /* [NODE LINKING & PORT AUTO-CORRECTION] 
-                     * We bind a pointer to the mesh node and take the logical port 
-                     */
-                    int display_port = ntohs(address.sin_port);
-                    g_conn.subscribers[i].node_ptr = NULL; 
-                    
-                    for (int n = 0; n < cluster_node_count; n++) {
-                        if (mesh_addr_compare(&cluster_nodes[n], g_conn.subscribers[i].ip_address)) { 
-                            g_conn.subscribers[i].node_ptr = &cluster_nodes[n]; /* Link the subscriber to the mesh node for future reference */
-                            if (cluster_nodes[n].port > 0) {
-                                display_port = cluster_nodes[n].port;
-                            }
-                            break;
-                        }
-                    }
-                    g_conn.subscribers[i].port = display_port;
-                    g_conn.subscribers[i].connect_time = time(NULL);
-                    g_conn.subscribers[i].out_head = NULL;
-                    g_conn.subscribers[i].out_tail = NULL;
-                    g_conn.subscribers[i].read_state = READ_LEN;
-                    g_conn.subscribers[i].expected_msg_len = 0;
-                    g_conn.subscribers[i].in_buffer = NULL;
-                    g_conn.subscribers[i].in_pos = 0;
-                    g_conn.subscribers[i].mode = 0;
-                    g_conn.subscribers[i].type = SUB_TYPE_CLIENT; 
-                    g_conn.subscribers[i].auth_state = AUTH_NONE;
-                    g_conn.subscribers[i].last_repl_id = 0;
-                    g_conn.subscribers[i].pubkey_hash[0] = '\0';
-                    g_conn.subscribers[i].close_after_send = false;
-
-                    log_event("DEBUG", new_socket, g_conn.subscribers[i].ip_address, g_conn.subscribers[i].port, "New connection");
+        /* Handle new incoming connections (drain the accept queue). */
+        for (int k = 0; k < n_evs; k++) {
+            if (evs[k].data.fd != server_fd) continue;
+            for (;;) {
+                new_socket = accept(server_fd, (struct sockaddr *)&address,
+                                    (socklen_t*)&addrlen);
+                if (new_socket < 0) {
+                    if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+                        log_event("ERROR", -1, NULL, 0, "Accept failed: %s", strerror(errno));
                     break;
                 }
-            }
-            if (i == max_clients) {
-                char *error_msg = "Error: Too many clients\n";
-                send(new_socket, error_msg, strlen(error_msg), 0);
-                log_event("WARN", new_socket, inet_ntoa(address.sin_addr), ntohs(address.sin_port), "Connection refused: MAX_CLIENTS reached");
-                close(new_socket);
-                SRV_UNLOCK();
-                continue;
+                int flags = fcntl(new_socket, F_GETFL, 0);
+                if (flags == -1 || fcntl(new_socket, F_SETFL, flags | O_NONBLOCK) == -1) {
+                    log_event("ERROR", new_socket, inet_ntoa(address.sin_addr), ntohs(address.sin_port), "fcntl O_NONBLOCK failed");
+                    close(new_socket);
+                    continue;
+                }
+
+                int i;
+                for (i = 0; i < max_clients; i++) {
+                    if (g_conn.client_sockets[i] == 0) {
+                        g_conn.client_sockets[i] = new_socket;
+                        g_conn.subscribers[i].sock = new_socket;
+                        inet_ntop(AF_INET, &address.sin_addr, g_conn.subscribers[i].ip_address, INET_ADDRSTRLEN);
+
+                        /* [NODE LINKING & PORT AUTO-CORRECTION]
+                         * Bind a pointer to the mesh node and take the logical port. */
+                        int display_port = ntohs(address.sin_port);
+                        g_conn.subscribers[i].node_ptr = NULL;
+                        for (int n = 0; n < cluster_node_count; n++) {
+                            if (mesh_addr_compare(&cluster_nodes[n], g_conn.subscribers[i].ip_address)) {
+                                g_conn.subscribers[i].node_ptr = &cluster_nodes[n];
+                                if (cluster_nodes[n].port > 0) display_port = cluster_nodes[n].port;
+                                break;
+                            }
+                        }
+                        g_conn.subscribers[i].port = display_port;
+                        g_conn.subscribers[i].connect_time = time(NULL);
+                        g_conn.subscribers[i].out_head = NULL;
+                        g_conn.subscribers[i].out_tail = NULL;
+                        g_conn.subscribers[i].read_state = READ_LEN;
+                        g_conn.subscribers[i].expected_msg_len = 0;
+                        g_conn.subscribers[i].in_buffer = NULL;
+                        g_conn.subscribers[i].in_pos = 0;
+                        g_conn.subscribers[i].mode = 0;
+                        g_conn.subscribers[i].type = SUB_TYPE_CLIENT;
+                        g_conn.subscribers[i].auth_state = AUTH_NONE;
+                        g_conn.subscribers[i].last_repl_id = 0;
+                        g_conn.subscribers[i].pubkey_hash[0] = '\0';
+                        g_conn.subscribers[i].close_after_send = false;
+
+                        struct epoll_event cev = { .events = EPOLLIN, .data.fd = new_socket };
+                        if (epoll_ctl(g_epfd, EPOLL_CTL_ADD, new_socket, &cev) == 0)
+                            g_conn.subscribers[i].ep_events = EPOLLIN;
+
+                        log_event("DEBUG", new_socket, g_conn.subscribers[i].ip_address, g_conn.subscribers[i].port, "New connection");
+                        break;
+                    }
+                }
+                if (i == max_clients) {
+                    char *error_msg = "Error: Too many clients\n";
+                    send(new_socket, error_msg, strlen(error_msg), 0);
+                    log_event("WARN", new_socket, inet_ntoa(address.sin_addr), ntohs(address.sin_port), "Connection refused: MAX_CLIENTS reached");
+                    close(new_socket);
+                }
             }
         }
 
-        /* Process client activity inside the main loop */
-        for (int i = 0; i < max_clients; i++) {
-            sd = g_conn.client_sockets[i];
-            if (sd <= 0) continue;
+        /* Process client activity for every reported descriptor. */
+        for (int k = 0; k < n_evs; k++) {
+            int efd = evs[k].data.fd;
+            if (efd == server_fd || (g_wake_fd >= 0 && efd == g_wake_fd)) continue;
+            int i;
+            for (i = 0; i < max_clients; i++)
+                if (g_conn.client_sockets[i] == efd) break;
+            if (i == max_clients) continue;   /* slot already recycled */
+            sd = efd;
 
-            if (FD_ISSET(sd, &writefds)) {
+            if (evs[k].events & (EPOLLOUT | EPOLLERR | EPOLLHUP)) {
                 process_out(i, sd);
             }
-
-            /* Check if the socket was closed during process_out */
-            if (g_conn.client_sockets[i] <= 0) continue; 
-
-            if (FD_ISSET(sd, &readfds)) {
-
+            if (g_conn.client_sockets[i] <= 0) continue;
+            if (evs[k].events & (EPOLLIN | EPOLLERR | EPOLLHUP)) {
                 process_client_input(i, sd, server_fd);
             }
         }
