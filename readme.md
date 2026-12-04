@@ -242,7 +242,7 @@ Controls the `gorgonad` daemon behavior.
 port = 7777                                            # Listen port
 max_alerts = 1000                                      # Max alerts stored per key (systemctl reload gorgonad)
 max_alert_ttl = 7776000                                # (90 days) lifetime in seconds (systemctl reload gorgonad)
-max_clients = 100                                      # Concurrent client connections (systemctl reload gorgonad; decrease closes excess slots)
+max_clients = 1024                                     # Connection slot ceiling; slots are allocated on demand up to this limit (systemctl reload gorgonad; decrease closes excess slots)
 max_log_size = 10                                      # Log rotation size in MB (systemctl reload gorgonad)
 log_level = info                                       # info, error, or debug (systemctl reload gorgonad)
 max_message_size = 5                                   # Max message size in MB (systemctl reload gorgonad)
@@ -570,10 +570,10 @@ cmd="status BQQCyN8zo4La2lRSIQ2jLp5imEa0JzdXp2PKogP3"; echo "$cmd" | nc 46.138.2
 **Output:**
 ```ini
 --- Gorgona Node [46.138.247.148 7777] Detailed Status ---
-Version: 3.5.7
+Version: 3.5.8
 Uptime: 0d 0h 1m
 Connections:
-  - Active Clients: 3 / 100
+  - Active Clients: 3 / 1024
   - Authenticated Peers: 6 / 1 (connected)
 Storage Metrics:
   - DB Storage Mode: Persistent (Disk)
@@ -582,7 +582,7 @@ Storage Metrics:
   - Cluster Pulse (MaxID): 167001095340032
   - Database Size: 2.45 MB
   - Disk Waste (Awaiting Vacuum): 1
-  - Vacuum CHeck Interval: 300 sec
+  - Vacuum Check Interval: 300 sec
   - Vacuum Threshold: 50%
   - History Starts From:  [2026-04-05 12:51:59 UTC]
   - Last Data Ingest:     [2026-04-17 21:29:11 UTC]
@@ -600,7 +600,7 @@ Operational Configuration:
 ```bash
 gorgonad [-v|--verbose] [-h|--help] [-V|--version] [-c|--conf <path>]
 ```
-The server reads settings from `/etc/gorgona/gorgonad.conf` by default, or from a custom path specified via `-c/--conf`. If the config file is missing, built-in defaults are used (port = 5555, max alerts = 1000, max clients = 100, log_level = "info", use_disk_db = false, data_dir = /var/lib/gorgona, conf_dir = /etc/gorgona).
+The server reads settings from `/etc/gorgona/gorgonad.conf` by default, or from a custom path specified via `-c/--conf`. If the config file is missing, built-in defaults are used (port = 5555, max alerts = 1000, max clients = 1024, log_level = "info", use_disk_db = false, data_dir = /var/lib/gorgona, conf_dir = /etc/gorgona).
 
 Use `-h` or `--help` for configuration help.
 
@@ -767,54 +767,38 @@ gorgona -ed listen new RWTPQzuhzBw=
 
 ### Flowchart of Server Operation
 
-The server uses a high-performance `select()`-based multiplexing loop to handle binary and text protocols simultaneously.
+Since 3.5.8 the server runs a multi-threaded reactor: one **connection thread** on an `epoll` loop (level-triggered with a per-slot interest cache) handles socket lifecycle, framing and outbound flushes; **M core workers** (one per storage shard) consume typed event queues and execute command handlers. All mutations of a recipient key are routed to the shard owning `xxh3_64(pubkey_hash) % M`, so per-key hash chains stay deterministic while disk I/O and chain computation parallelize across cores. Lock order is fixed: SHARD -> SRV (conn/mesh). Connection slots are allocated dynamically from a free list up to `max_clients`. A full engineering write-up with benchmarks is here: [From select() to multi-core](https://sqlmaster.mooo.com/en/posts/from-select-to-multi-core-refactoring-the-gorgona-server-without-losing-hash-chain-determinism/).
 
 ```mermaid
 graph TD
-    A[("Start Server")] --> B{Incoming Event}
-    B -->|New Connection| C["Accept & Non-blocking Setup"]
-    B -->|Data Received| D{Protocol Sniffer}
-    B -->|Timer: 10s| REPL_MGR["Peer Connection Manager"]
+    A[("Start Server")] --> B{epoll event on conn thread}
+    B -->|New Connection| C["Accept: dynamic slot from free list, O_NONBLOCK"]
+    B -->|Data Received| D{Buffered frame reader}
+    B -->|Timer tick| REPL_MGR["Peer manager / maintenance"]
 
-    D -->|First Byte < 32| E["Binary Mode: Parse Header & Payload"]
-    D -->|First Byte >= 32| F["Text Mode: Handle Interactive Commands"]
+    D -->|AUTH frame| AUTHX["Applied inline on conn thread (SRV lock)"]
+    D -->|Other binary frame| RROUTE{"Route by recipient hash field"}
+    RROUTE -->|SEND/REPL/REVOKE/SYNC_*| Q1[("Shard queue 0..M-1")]
+    RROUTE -->|MGMT/SYNC/LISTEN slow path| Q0[("Conn/mesh lane queue")]
 
-    E --> G{Command Dispatcher}
-    F --> G
+    Q1 --> W1["Core worker: SHARD lock -> handle_command"]
+    Q0 --> W2["Core worker: SRV-scoped handlers, no shard lock"]
 
-    G -->|AUTH / SYNC| REPL_LOGIC["P2P Reconciliation"]
-    G -->|SEND / REPL| H{Security & Anti-Replay}
-    G -->|LISTEN / SUBSCRIBE| I["Filter & Fetch Alerts"]
-    G -->|REVOKE| REV["Verify Signature & Deactivate"]
-        REV -->|Propagate| FORWARD
+    W1 --> CHAIN["Chain insert/rebuild under shard mutex<br/>per-worker snowflake IDs"]
+    CHAIN --> ENQ["notify_subscribers / enqueue_message<br/>(SRV lock, order SHARD -> SRV)"]
+    W2 --> ENQ
 
-    H -->|Valid| K["Add to DB & Notify Subscribers"]
-    K -->|If new local| FORWARD["Broadcast to Peers"]
-
-    REPL_LOGIC --> REPL_SYNC["Mutual History Reconciliation"]
-    REPL_MGR -->|Reconnect| C
-
-    I --> L["Queue Data/Success Msg"]
-    K --> L
-
-    L --> M{Close After Send?}
-    M -->|Yes| N["Set Graceful Shutdown Flag"]
-
-    B -->|Socket Writable| O["Process Outbound Queue"]
-    O --> P{Flag Set & Queue Empty?}
-    P -->|Yes| Q["Graceful Socket Close"]
-
-    %% Styles
-    classDef startEnd fill:#2b5b84,stroke:#1a3f5c,stroke-width:2px,color:#fff,font-weight:bold
-    classDef process fill:#4a90c4,stroke:#2c5a7a,stroke-width:2px,color:#fff
-    classDef decision fill:#e67e22,stroke:#b45f1b,stroke-width:2px,color:#fff
-    classDef special fill:#27ae60,stroke:#1e8449,stroke-width:2px,color:#fff
+    ENQ --> L["Per-subscriber outbound queue"]
+    B -->|Socket writable| O["process_out: flush OutBuffer chain"]
+    O --> P{close_after_send or close_requested?}
+    P -->|Yes| Q["Graceful close on conn thread only"]
+    REPL_MGR -->|PING/PEX/SYNC gossip| L
 
     class A,Q startEnd
-    class C,E,F,I,K,FORWARD,REPL_SYNC,L,N,O process
-    class B,D,G,H,M,P decision
-    class REPL_MGR,REPL_LOGIC special
+    class C,D,AUTHX,CHAIN,ENQ,L,O,REPL_MGR,W1,W2 process
+    class B,RROUTE,P decision
 ```
+
 <details>
 <summary><b>Click to view detailed internal logic (Packet parsing, State machine, DB Sync)</b></summary>
 
@@ -826,7 +810,7 @@ graph TD
    v
 [Initialization]
    - Read configuration (default: /etc/gorgona/gorgonad.conf, or path from -c/--conf)
-   - Initialize Global Data: client_sockets[MAX_CLIENTS], subscribers[MAX_CLIENTS]
+   - Initialize contexts: StorageCtx per shard (g_shards[M]), ConnCtx (dynamic slot pool + fd->slot map), MeshCtx
    - Setup Logging: Open <log_file> or <data_dir>/gorgonad.log (Supports: error, info, debug)
    - If use_disk_db == true:
    |  - Load Recipients from <data_dir>/alerts/
@@ -840,51 +824,43 @@ graph TD
    - Register Signal Handlers (SIGINT/SIGTERM for shutdown, SIGPIPE ignore)
    |
    v
-[Main Loop (run_server)]
+[Conn Thread Main Loop (run_server)]
    |
-   |--[1] Prepare select() FD Sets:
-   |      - Add server_fd to readfds
-   |      - For each active client:
-   |         - Add to readfds (only if close_after_send is false)
-   |         - Add to writefds (if has_pending_data is true: out_head != NULL)
+   |--[1] epoll_wait(g_epfd, ...) - level-triggered, 5s cap.
+   |      Interest cache per slot: EPOLLOUT only while out_head != NULL,
+   |      EPOLLIN dropped once close_after_send is set; MOD only on change.
    |
-   |--[2] select(max_sd + 1, &readfds, &writefds, NULL, NULL)
+   |--[2] Maintenance tick (self-locking): expiry sweep per shard, PING/PEX
+   |      gossip, chain-sync audit, vacuum scheduling - SHARD -> SRV order.
    |
-   |--[3] Handle NEW CONNECTION (FD_ISSET server_fd):
-   |      - accept() -> check max_clients limit
-   |      - If OK: fcntl(O_NONBLOCK) -> Initialize Subscriber struct
-   |         - Set read_state = READ_LEN, in_pos = 0, close_after_send = false
+   |--[3] Accept drain: accept() until EAGAIN.
+   |      - conn_slot_alloc(): free list first, then grow up to max_clients / RLIMIT
+   |      - fcntl(O_NONBLOCK) -> initialize Subscriber -> register in epoll
    |
-   |--[4] Handle WRITABLE Client (FD_ISSET in writefds):
-   |      - Call process_out(sub_index, sd):
-   |         - Loop through OutBuffer queue -> send() payload chunks
-   |         - If sent < len: Update pos -> Break (wait for next select)
-   |         - If sent == len: Free buffer -> Move to next OutBuffer
-   |         - If queue empty AND close_after_send == true:
-   |            - Close socket -> Reset Subscriber struct -> Log "Task completed"
+   |--[4] Writable slots: process_out(sub_index, sd) under SRV lock.
+   |      - Flush OutBuffer chain; empty queue + close_after_send -> cleanup
    |
-   |--[5] Handle READABLE Client (FD_ISSET in readfds):
+   |--[5] Readable slots: process_client_input(sub_index, sd)
    |      |
-   |      |----> [State: READ_LEN (Protocol Sniffer)]
-   |      |         - Read 1 byte into in_buffer
-   |      |         - If byte < 32 AND not (\n, \r, \t): BINARY PROTOCOL
-   |      |            - Collect 4 bytes -> ntohl() -> expected_msg_len
-   |      |            - If length > max_message_size:
-   |      |               - Enqueue Error Msg -> Set close_after_send = true -> continue
-   |      |            - Allocate in_buffer -> Set read_state = READ_MSG
-   |      |         - Else: TEXT PROTOCOL (Interactive/Telnet)
-   |      |            - Buffer bytes until '\n' -> trim_string()
-   |      |            - If "info"/"version"/"?":
-   |      |               - Format response -> enqueue_text_only() -> Set close_after_send = true
-   |      |            - Else: Log "Unknown text command" -> Set close_after_send = true
+   |   |      |----> Buffered frame reader: one recv() per wakeup into a 64KB
+   |      |     ring, frames and text lines parsed back-to-back from memory.
+   |      |     First byte < 32 -> binary length-prefix framing; otherwise
+   |      |     text commands (info/version/?) answered inline.
    |      |
-   |      |----> [State: READ_MSG (Data Collection)]
-   |      |         - Read up to expected_msg_len into in_buffer
-   |      |         - If complete: 
-   |      |            - handle_command(sub_index, in_buffer) -> See [Dispatcher]
-   |      |            - Free in_buffer -> Reset in_pos -> Set read_state = READ_LEN
+   |      |----> Frame complete:
+   |      |     - "AUTH|..." applied INLINE on the conn thread under SRV lock,
+   |      |       so every later frame of this connection sees auth state
+   |      |     - everything else routed to a core worker queue by recipient
+   |      |       hash; queue full -> frame_pending, socket paused, retried
+   |      |       on the sweep tick (data is never dropped)
    |
    v
+[Core Workers (M threads: one queue per shard + slow lane)]
+   - Pop event -> validate slot generation under SRV -> shadow-copy Subscriber
+   - Storage-scoped frames run under the SHARD mutex against the shadow;
+     writes to live subscriber state use short srv_enter sections
+   - Per-worker snowflake ID streams; max_alert_id watermarks are atomic CAS-max
+
 [Command Dispatcher (handle_command)]
    |
    |----> [SEND|...]
@@ -920,45 +896,91 @@ graph TD
 ---
 
 **Client Architecture**
+
+The `gorgona` client is a stateless CLI with a self-healing connection engine: it prefers the last known good **sticky node** (`<data_dir>/sticky_node`), falls back to parallel non-blocking probes (Happy Eyeballs) across peers learned from PEX gossip (`peers.cache`), and quarantines failures in a shared penalty table (`/dev/shm/gorgona_penalties`). Exactly-once semantics come from an append-only `history.log` watermark; time-locked payloads wait in an in-RAM pending queue until their `unlock_at` moment.
+
 ```mermaid
 graph TD
     CL_START[("Start Client")] --> CL_CONF{PSK set?}
-    CL_CONF -->|No| CL_LEGACY["Legacy Mode: Connect to Config IP"]
-    CL_CONF -->|Yes| CL_SMART["Mesh Mode: Parallel Probes to Top-3 Nodes"]
-    CL_SMART --> CL_AUTH["L2 Handshake"]
-    CL_AUTH --> CL_PEX["Receive & Cache Topology"]
-    
-    CL_LEGACY --> RECV
-    CL_PEX --> RECV
+    CL_CONF -->|No| CL_LEGACY["Direct connect to config IP"]
+    CL_CONF -->|Yes| CL_STICKY{"Sticky node alive?"}
+    CL_STICKY -->|Yes| CL_CONN["Connect (sticky)"]
+    CL_STICKY -->|No| CL_PROBE["Parallel Happy-Eyeballs probes<br/>over peers.cache, penalties applied"]
+    CL_PROBE --> CL_CONN
 
-    RECV["Receive Packet from Mesh"] --> CMD_TYPE{Is ALERT or REVOKE?}
+    CL_CONN --> CL_MODE{Command}
 
-    %% Revocation Flow
-    CMD_TYPE -->|REVOKE| REV_PROC["Scan Memory Queue"]
-    REV_PROC --> REV_DONE["Remove Task from RAM"]
+    CL_MODE -->|send| CL_ENC["RSA-OAEP key transport + AES-256-GCM<br/>SEND frame: hash, unlock_at, expire_at, ciphertext"]
+    CL_ENC --> CL_AUTH["AUTH|psk|0|0|0 -> AUTH_SUCCESS|max_alerts|ttl"]
+    CL_AUTH --> CL_ACK{"Wait for ACK<br/>(skip unsolicited MGMT gossip)"}
 
-    %% Alert Flow
-    CMD_TYPE -->|ALERT| IDEM{ID in history.log?}
-    IDEM -->|Yes| DROP["Discard Duplicate"]
-    IDEM -->|No| TL_CHECK{Is Time-Locked?}
+    CL_MODE -->|listen / listen new| CL_SUB["LISTEN|hash|mode|count"]
+    CL_SUB --> CL_RECV["ALERT frames from server"]
+    CL_RECV --> IDEM{ID already in history.log?}
+    IDEM -->|Yes| DROP["Discard duplicate"]
+    IDEM -->|No| TL_CHECK{unlock_at in the future?}
+    TL_CHECK -->|Yes| PENDING[("In-RAM pending queue")]
+    TL_CHECK -->|No| DECRYPT["AES-GCM decrypt, record ID watermark"]
+    PENDING -.->|timer reaches unlock_at| DECRYPT
+    DECRYPT --> EXECP{-e/--exec?}
+    EXECP -->|no| SHOW["Display plaintext"]
+    EXECP -->|yes| GATE{"[exec_commands:<key>] / [exec_commands]<br/>match + time_limit"}
+    GATE -->|allowed| RUN["Run mapped script (daemonizable)"]
+    GATE -->|filtered out| SHOW
 
-    TL_CHECK -->|Yes| PENDING[("RAM Pending Queue")]
-    TL_CHECK -->|No| DECRYPT["Decrypt & Record ID"]
+    CL_RECV -->|REVOKE| REV["Remove ID from pending queue"]
 
-    DECRYPT --> EXEC["Run Command / Display"]
-    PENDING -.->|Timer: unlock_at| DECRYPT
+    CL_MODE -->|send-file / recv-file| FS["Chunked sync per [sync:key]:<br/>dir, direction rw/ro/wo, max_file_size,<br/>on_change hook after apply"]
 
-    %% Styles
-    classDef startEnd fill:#2b5b84,stroke:#1a3f5c,stroke-width:2px,color:#fff,font-weight:bold
-    classDef process fill:#4a90c4,stroke:#2c5a7a,stroke-width:2px,color:#fff
-    classDef decision fill:#e67e22,stroke:#b45f1b,stroke-width:2px,color:#fff
-    classDef storage fill:#9b59b6,stroke:#8e44ad,stroke-width:2px,color:#fff
-
-    class CL_START startEnd
-    class CL_LEGACY,CL_SMART,CL_AUTH,CL_PEX,RECV,REV_PROC,REV_DONE,DROP,DECRYPT,EXEC process
-    class CL_CONF,IDEM,CMD_TYPE,TL_CHECK decision
+    class CL_START,DROP startEnd
+    class CL_LEGACY,CL_STICKY,CL_CONN,CL_PROBE,CL_ENC,CL_AUTH,CL_SUB,CL_RECV,DECRYPT,SHOW,RUN,FS,REV process
+    class CL_CONF,CL_MODE,IDEM,TL_CHECK,EXECP,GATE decision
     class PENDING storage
 ```
+
+<details>
+<summary><b>Click to view detailed client internals</b></summary>
+
+---
+
+```ini
+[Connection resolution]
+   - No sync_psk in config -> plain connect to [server] ip:port (legacy mode)
+   - PSK set:
+     1. sticky_node file from the last successful session -> try it first
+     2. otherwise load peers.cache (PEX gossip topology), probe candidates
+        with parallel non-blocking connect() + select(timeout); failures are
+        marked bad in /dev/shm/gorgona_penalties and skipped for a cooldown
+
+[Send path]
+   - Encrypt: random AES-256 key -> GCM over the payload; AES key wrapped
+     with recipient RSA-OAEP public key
+   - Frame: SEND|<pubkey_hash_b64>|unlock_at|expire_at|text_b64|key_b64|iv_b64|tag_b64
+   - AUTH inline first (client advertises 0|0|0 caps), then the SEND frame
+   - Wait for "Alert ID: ... added successfully"; unsolicited MGMT/PEX frames
+     that land in between are skipped, never mistaken for the ACK
+
+[Listen path]
+   - LISTEN|<hash>|<mode>|<count>; modes: new (live), last N (history), lock, all
+   - history.log watermark: every delivered alert ID is recorded; on restart
+     and on re-delivery through another node the ID check drops duplicates
+   - Time-locked alerts (unlock_at > mesh time) are parked in a RAM pending
+     list with their ciphertext; a per-loop timer fires them at unlock_at
+   - REVOKE frames from the server remove IDs from the pending list before
+     they ever execute (signature was verified server-side by the owner key)
+   - -e/--exec: decrypted text is matched against [exec_commands:<key>] and
+     global [exec_commands] mappings; a rule may carry time_limit <sec> and
+     maps to a script path, not a free-form shell line. Empty section means
+     "run every decrypted message" only when explicitly configured so
+
+[File sync]
+   - Per-key [sync:<pubkey>] sections: dir root, direction (ro/wo/rw),
+     max_file_size cap, on_change hook executed after a file lands
+   - Files travel as chunked frames through the same encrypted pipeline,
+     so replication and hash chaining protect them exactly like alerts
+```
+</details>
+
 ---
 
 #### Advanced Use Case: The Dead Man's Switch (DMS)
@@ -1029,9 +1051,12 @@ The dashboard provides insights into:
 - **Authorized Revocation**: Implemented RSA-signed cancellation of scheduled tasks with global mesh propagation (Tombstones logic).
 - **Symmetric Sidecar Mesh**: Achieving ultimate resilience by deploying Gorgonad on every node as a local proxy. [See prom_push](plugins/prom_push/readme.md).
 
+- **High-Concurrency Engine**: `select()` replaced by an `epoll` reactor with a dynamic slot pool (10k+ concurrent connections measured), conn/core thread split and shard-parallel command execution keyed by recipient hash. Permutation-invariance tests guarantee chain determinism is preserved at any shard count. [Detailed write-up with benchmarks](https://sqlmaster.mooo.com/en/posts/from-select-to-multi-core-refactoring-the-gorgona-server-without-losing-hash-chain-determinism/).
+
 **Next Frontiers:**
+- **State Root Consistency**: Merkle tree over per-key chains with epoch rollover for global cross-node verification of mesh state.
 - **Snowflake Oracle Protocol**: Implementing pairing-based threshold cryptography (BLS) to ensure time-locked payloads remain mathematically undecryptable until a verifiable P2P consensus of $K$-of-$N$ nodes reconstructs the decryption key upon reaching a target Snowflake ID. [White Paper: The Snowflake Oracle Protocol](docs/snowflake_oracle_protocol.md)
-- **High-Concurrency Engine**: Migration from `select()` to **`epoll()` (Linux)** or **`io_uring`** to support thousands of simultaneous P2P connections per node with zero overhead.
+
 - **Consensus Hardening**: Exploring lightweight **Raft** or **Paxos** implementations for atomic cluster-wide configuration changes and state synchronization.
 
 #### Suggestions and contributions are welcome!
