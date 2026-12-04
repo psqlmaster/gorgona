@@ -134,6 +134,14 @@ every alert ID must carry the same "Hash in the chain" everywhere.
 ./test/docker/hash_check.sh [KEY] [COUNT]   # default: newest key on node-a, last 20
 ```
 
+## Storage coverage
+
+node-e runs with `use_disk_db = true` and a named volume (`node-e-data` ->
+`/var/lib/gorgona`), the other four nodes keep the in-memory path. Every
+regression therefore exercises both storage modes, and any redeploy or restart
+of node-e additionally verifies reload-from-disk: its chains must still match
+the memory nodes in hash_check.
+
 ## Load test
 
 `load_test.sh` pushes PAR alerts x COUNT senders from every node on one fresh
