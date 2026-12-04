@@ -35,7 +35,7 @@ size_t evq_depth(void);
 
 /* Core worker thread entry: waits on the queue and dispatches through the
  * registered hook so the caller can wrap it in the server state lock. */
-typedef void (*core_dispatch_fn)(int slot, char *data);
+typedef void (*core_dispatch_fn)(int slot, int fd, char *data);
 void evq_set_dispatcher(core_dispatch_fn fn);
 void *core_worker(void *arg);
 void evq_request_stop(void);
