@@ -86,6 +86,9 @@ typedef struct {
     unsigned char *rb;
     size_t rb_len;
     size_t rb_pos;
+    /* Assembled frame kept in in_buffer while the event queue is full
+     * (backpressure: we stop consuming from this socket, never drop). */
+    bool frame_pending;
     bool close_after_send;
     struct MeshNode *node_ptr;
 } Subscriber;
