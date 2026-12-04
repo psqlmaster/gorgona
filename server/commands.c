@@ -803,18 +803,25 @@ static void process_sync(int i, char *buffer) {
     if (sub->auth_state != AUTH_OK) return;
     uint64_t last_id = strtoull(buffer + 5, NULL, 10);
     /* [FIX] Защита от дублирования SYNC-запросов (Anti-Flood) */
-    static uint64_t last_sync_id[MAX_CLIENTS] = {0};
-    static time_t last_sync_time[MAX_CLIENTS] = {0};
+    static uint64_t *last_sync_id = NULL;
+    static time_t *last_sync_time = NULL;
+    if (!last_sync_id) {
+        last_sync_id  = calloc(g_conn.capacity, sizeof(uint64_t));
+        last_sync_time = calloc(g_conn.capacity, sizeof(time_t));
+        if (!last_sync_id || !last_sync_time) { free(last_sync_id); last_sync_id = NULL; }
+    }
     time_t now = time(NULL);
-    if (last_sync_id[i] == last_id && (now - last_sync_time[i]) < 5) {
+    if (last_sync_id && last_sync_id[i] == last_id && (now - last_sync_time[i]) < 5) {
         if (verbose) {
             log_event("DEBUG", sub->sock, sub->ip_address, sub->port,
                       "Ignoring duplicate SYNC for ID %" PRIu64 " (cooldown)", last_id);
         }
         return;
     }
-    last_sync_id[i] = last_id;
-    last_sync_time[i] = now;
+    if (last_sync_id) {
+        last_sync_id[i] = last_id;
+        last_sync_time[i] = now;
+    }
     int count = 0;
     for (int r = 0; r < g_storage.recipient_count; r++) {
         Recipient *rec = &g_storage.recipients[r];
@@ -899,15 +906,17 @@ static void process_mgmt_frame(int sub_index, char *frame) {
 
         /* [ANTI-ENTROPY] */
         uint64_t my_max_id = get_max_alert_id();
-        static time_t last_sync_sent_time[MAX_CLIENTS] = {0};
+        static time_t *last_sync_sent_time = NULL;
+        if (!last_sync_sent_time)
+            last_sync_sent_time = calloc(g_conn.capacity, sizeof(time_t));
         time_t now_ae = time(NULL);
         
         /* Отправляем SYNC не чаще одного раза в 2 секунды на одного пира */
-        if (remote_max_id > my_max_id && (now_ae - last_sync_sent_time[sub_index]) > 2) {
+        if (remote_max_id > my_max_id && (!last_sync_sent_time || (now_ae - last_sync_sent_time[sub_index]) > 2)) {
             char sync_req[64];
             snprintf(sync_req, sizeof(sync_req), "SYNC|%" PRIu64, my_max_id);
             enqueue_message(sub_index, sync_req, strlen(sync_req));
-            last_sync_sent_time[sub_index] = now_ae;
+            if (last_sync_sent_time) last_sync_sent_time[sub_index] = now_ae;
         }
 
         /* [MESH TOPOLOGY UPDATE] */

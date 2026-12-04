@@ -29,6 +29,53 @@
 FILE *log_file = NULL;
 StorageCtx g_storage = {0};
 ConnCtx g_conn = {0};
+
+void conn_ctx_init(int cap) {
+    if (cap < 16) cap = 16;
+    g_conn.client_sockets = calloc(cap, sizeof(int));
+    g_conn.subscribers    = calloc(cap, sizeof(Subscriber));
+    g_conn.slot_stack     = malloc(cap * sizeof(int));
+    g_conn.fd_slot_cap    = cap + 1024;   /* fds may exceed slot count */
+    g_conn.fd_slot        = malloc(g_conn.fd_slot_cap * sizeof(int));
+    for (int f = 0; f < g_conn.fd_slot_cap; f++) g_conn.fd_slot[f] = -1;
+    /* Slots are minted lazily low-first via next_fresh; the stack only
+     * holds released indices. Keeps allocation O(1) and never hands out
+     * an index beyond the live max_clients limit. */
+    g_conn.slot_top = 0;
+    g_conn.next_fresh = 0;
+    g_conn.capacity = cap;
+}
+
+int conn_slot_alloc(void) {
+    if (g_conn.slot_top > 0)
+        return g_conn.slot_stack[--g_conn.slot_top];
+    int lim = (max_clients < g_conn.capacity) ? max_clients : g_conn.capacity;
+    if (g_conn.next_fresh < lim)
+        return g_conn.next_fresh++;
+    return -1;
+}
+
+void conn_slot_release(int slot) {
+    if (slot < 0 || slot >= g_conn.capacity) return;
+    if (g_conn.slot_top >= g_conn.capacity) return;   /* double-release guard */
+    g_conn.slot_stack[g_conn.slot_top++] = slot;
+}
+
+int conn_find_slot_by_fd(int fd) {
+    if (fd > 0 && fd < g_conn.fd_slot_cap) {
+        int s = g_conn.fd_slot[fd];
+        if (s >= 0 && s < g_conn.capacity && g_conn.client_sockets[s] == fd)
+            return s;
+    }
+    /* Fallback scan keeps correctness even if a registration point is missed. */
+    for (int i = 0; i < max_clients; i++)
+        if (g_conn.client_sockets[i] == fd) return i;
+    return -1;
+}
+
+void conn_fd_slot_map(int fd, int slot) {
+    if (fd >= 0 && fd < g_conn.fd_slot_cap) g_conn.fd_slot[fd] = slot;
+}
 MeshCtx g_mesh = {0};
 int max_alerts = DEFAULT_MAX_ALERTS;
 size_t max_log_size = DEFAULT_MAX_LOG_SIZE;
