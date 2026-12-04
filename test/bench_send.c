@@ -40,6 +40,8 @@ static long g_shuffle = 0;          /* 0 = keep file order */
 static int g_max_alerts = 50;       /* must match server config for peer auth */
 static int g_max_ttl = 86400;
 static const char *g_journal = "journal.txt";
+static int g_hold_sec = 5;
+static int g_refresh_ts = 0;        /* rewrite timestamps on replay */
 
 typedef struct { char **keys; int n; } keyset_t;   /* full paths to .pub */
 static keyset_t g_keyset;
@@ -296,7 +298,23 @@ static int mode_replay(void) {
     struct timeval tv0; gettimeofday(&tv0, 0);
     long sent = 0;
     for (int i = 0; i < n; i++) {
-        if (send_frame(s, lines[i], strlen(lines[i]))) break;
+        char *line = lines[i];
+        if (g_refresh_ts) {
+            /* REPL|id|create|unlock|expire|active|... : replace fields 3-5. */
+            static char buf[256 * 1024];
+            char *d[5] = {NULL};
+            char *p = line;
+            for (int k = 0; k < 5 && p; k++) { d[k] = strchr(p, '|'); p = d[k] ? d[k] + 1 : NULL; }
+            if (d[4]) {
+                size_t head = (size_t)(d[1] - line) + 1;          /* "REPL|id|" */
+                snprintf(buf, sizeof buf, "%.*s%ld|%ld|%ld",
+                         (int)head, line, (long)time(NULL), (long)time(NULL),
+                         (long)(time(NULL) + 86400));
+                strcat(buf, d[4]);                                 /* "|active|..." */
+                line = buf;
+            }
+        }
+        if (send_frame(s, line, strlen(line))) break;
         sent++;
         if (sent % 256 == 0) {
             /* REPL produces no per-frame ACK on the server; just make sure
@@ -313,12 +331,15 @@ static int mode_replay(void) {
     double dt = (tv1.tv_sec - tv0.tv_sec) + (tv1.tv_usec - tv0.tv_usec) / 1e6;
     printf("replay: %ld frames in %.2fs = %.0f frame/s\n", sent, dt, dt > 0 ? sent / dt : 0.0);
     /* Grace: let the server finish reading our last frames; closing right
-     * after write would RST it mid-payload. Drain anything it sends back. */
+     * after write would RST it mid-payload. Then keep the connection open
+     * while the server drains its event queues (REPL has no per-frame ACK,
+     * and cleanup on close discards undelivered frames). */
     for (;;) {
         char *f = read_frame(s, 2);
         if (!f) break;
         free(f);
     }
+    if (g_hold_sec > 0) sleep(g_hold_sec);
     close(s);
     return sent == n ? 0 : 1;
 }
@@ -346,6 +367,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--journal")) { NEXT("--journal"); g_journal = argv[i]; }
         else if (!strcmp(argv[i], "--max-alerts")) { NEXT("--max-alerts"); g_max_alerts = atoi(argv[i]); }
         else if (!strcmp(argv[i], "--max-ttl")) { NEXT("--max-ttl"); g_max_ttl = atoi(argv[i]); }
+        else if (!strcmp(argv[i], "--refresh-ts")) { g_refresh_ts = 1; }
+        else if (!strcmp(argv[i], "--hold")) { NEXT("--hold"); g_hold_sec = atoi(argv[i]); }
         else { fprintf(stderr, "unknown arg %s\n", argv[i]); return 2; }
     }
     load_keys();
