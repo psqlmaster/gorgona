@@ -27,7 +27,39 @@
 #include <sys/time.h>
 
 FILE *log_file = NULL;
-StorageCtx g_storage = {0};
+ShardCtx g_shards[MAX_SHARDS] = {{{0}}};
+int g_num_shards = 1;
+
+void shards_init(int num_shards) {
+    if (num_shards < 1) num_shards = 1;
+    if (num_shards > MAX_SHARDS) num_shards = MAX_SHARDS;
+    g_num_shards = num_shards;
+}
+
+int shard_index_for_hash(const unsigned char *hash) {
+    if (!hash) return 0;
+    uint64_t h = XXH3_64bits(hash, PUBKEY_HASH_LEN);
+    return (int)(h % (unsigned)g_num_shards);
+}
+
+uint64_t storage_get_max_alert_id(void) {
+    uint64_t m = 0;
+    for (int s = 0; s < g_num_shards; s++)
+        if (g_shards[s].storage.max_alert_id > m)
+            m = g_shards[s].storage.max_alert_id;
+    return m;
+}
+
+void storage_bump_max_alert_id(uint64_t id) {
+    /* With M=1 this is the old direct write; per-shard CAS comes in 6b. */
+    for (int s = 0; s < g_num_shards; s++)
+        if (id > g_shards[s].storage.max_alert_id)
+            g_shards[s].storage.max_alert_id = id;
+}
+
+/* Convenience alias: legacy code paths that operate on "the" storage in
+ * single-shard mode. All recipient-iterating sites must use shard loops. */
+#define g_storage (g_shards[0].storage)
 ConnCtx g_conn = {0};
 
 void conn_ctx_init(int cap) {
@@ -235,9 +267,10 @@ void free_alert(Alert *alert) {
 
 static Recipient *find_recipient(const unsigned char *hash) {
     if (!hash) return NULL;
-    for (int i = 0; i < g_storage.recipient_count; i++) {
-        if (memcmp(g_storage.recipients[i].hash, hash, PUBKEY_HASH_LEN) == 0) {
-            return &g_storage.recipients[i];
+    StorageCtx *st = &g_shards[shard_index_for_hash(hash)].storage;
+    for (int i = 0; i < st->recipient_count; i++) {
+        if (memcmp(st->recipients[i].hash, hash, PUBKEY_HASH_LEN) == 0) {
+            return &st->recipients[i];
         }
     }
     return NULL;
@@ -282,23 +315,24 @@ Recipient *add_recipient(const unsigned char *hash) {
     Recipient *existing = find_recipient(hash);
     if (existing) return existing;
 
-    if (g_storage.recipient_count >= g_storage.recipient_capacity) {
-        int new_cap = g_storage.recipient_capacity + INITIAL_RECIPIENT_CAPACITY;
-        Recipient *new_recipients = realloc(g_storage.recipients, sizeof(Recipient) * new_cap);
+    StorageCtx *st = &g_shards[shard_index_for_hash(hash)].storage;
+    if (st->recipient_count >= st->recipient_capacity) {
+        int new_cap = st->recipient_capacity + INITIAL_RECIPIENT_CAPACITY;
+        Recipient *new_recipients = realloc(st->recipients, sizeof(Recipient) * new_cap);
         if (!new_recipients) return NULL;
-        g_storage.recipients = new_recipients;
-        g_storage.recipient_capacity = new_cap;
+        st->recipients = new_recipients;
+        st->recipient_capacity = new_cap;
     }
 
-    Recipient *rec = &g_storage.recipients[g_storage.recipient_count];
+    Recipient *rec = &st->recipients[st->recipient_count];
     memset(rec, 0, sizeof(Recipient));
     memcpy(rec->hash, hash, PUBKEY_HASH_LEN);
     rec->fd = -1; /* Important: Initialize to -1, not 0 */
     rec->capacity = max_alerts;
     rec->alerts = malloc(sizeof(Alert) * rec->capacity);
     if (!rec->alerts) return NULL;
-    
-    g_storage.recipient_count++;
+
+    st->recipient_count++;
     return rec;
 }
 
@@ -306,18 +340,18 @@ Recipient *add_recipient(const unsigned char *hash) {
  * Removes a recipient from the global array using "Swap with Last" logic.
  * This is O(1) and safe for single-threaded event loops.
  */
-void remove_recipient_at_index(int index) {
-    if (index < 0 || index >= g_storage.recipient_count) return;
+void remove_recipient_at_index(StorageCtx *st, int index) {
+    if (index < 0 || index >= st->recipient_count) return;
     /* We are clearing the alerts and the alert array for this recipient */
-    for (int j = 0; j < g_storage.recipients[index].count; j++) {
-        free_alert(&g_storage.recipients[index].alerts[j]);
+    for (int j = 0; j < st->recipients[index].count; j++) {
+        free_alert(&st->recipients[index].alerts[j]);
     }
-    free(g_storage.recipients[index].alerts);
+    free(st->recipients[index].alerts);
 
-    if (index < g_storage.recipient_count - 1) {
-        memcpy(&g_storage.recipients[index], &g_storage.recipients[g_storage.recipient_count - 1], sizeof(Recipient));
+    if (index < st->recipient_count - 1) {
+        memcpy(&st->recipients[index], &st->recipients[st->recipient_count - 1], sizeof(Recipient));
     }
-    g_storage.recipient_count--;
+    st->recipient_count--;
 }
 
 /**
@@ -559,7 +593,7 @@ static int add_alert_impl(const unsigned char *pubkey_hash, time_t unlock_at, ti
     rec->last_hash = rec->alerts[rec->count - 1].curr_hash;
 
     add_to_repl_ring(alert->id, pubkey_hash);
-    if (alert->id > g_storage.max_alert_id) g_storage.max_alert_id = alert->id;
+    storage_bump_max_alert_id(alert->id);
 
     /* 6. PERSISTENCE */
     if (use_disk_db) {
@@ -680,12 +714,14 @@ void notify_subscribers(const unsigned char *pubkey_hash, Alert *new_alert) {
  */
 void storage_snapshot_for_sub(int sub_index, int mode, const char *pubkey_hash_b64_filter, int count) {
     time_t now = time(NULL);
-    for (int r = 0; r < g_storage.recipient_count; ) {
-        Recipient *rec = &g_storage.recipients[r];
+    for (int sh = 0; sh < g_num_shards; sh++)
+    for (int r = 0; r < g_shards[sh].storage.recipient_count; ) {
+        StorageCtx *st = &g_shards[sh].storage;
+        Recipient *rec = &st->recipients[r];
         clean_expired_alerts(rec);
         if (rec->count == 0 && use_disk_db) {
             if (alert_db_sync(rec) == 1) {
-                remove_recipient_at_index(r);
+                remove_recipient_at_index(st, r);
                 continue; 
             }
         }
@@ -898,7 +934,7 @@ void broadcast_replication(const unsigned char *pubkey_hash, Alert *alert, int e
  * Returns 0 if the database is empty.
  */
 uint64_t get_max_alert_id() {
-    return g_storage.max_alert_id;
+    return storage_get_max_alert_id();
 }
 
 /* 
@@ -946,8 +982,10 @@ void run_global_maintenance(void) {
     time_t cluster_now = (max_id > 0) ? snowflake_to_timestamp(max_id) : now;
     
     /* --- LAYER 1: Storage & Memory Cleanup --- */
-    for (int i = 0; i < g_storage.recipient_count; ) {
-        Recipient *rec = &g_storage.recipients[i];
+    for (int sh = 0; sh < g_num_shards; sh++)
+    for (int i = 0; i < g_shards[sh].storage.recipient_count; ) {
+        StorageCtx *st = &g_shards[sh].storage;
+        Recipient *rec = &st->recipients[i];
         /* Снять expired из RAM + увеличить waste_count */
         clean_expired_alerts_logic(rec, cluster_now);
         /* Лимит числа алертов на ключ */
@@ -973,7 +1011,7 @@ void run_global_maintenance(void) {
         if (need_sync && use_disk_db) {
             if (alert_db_sync(rec) == 1) {
                 /* файл пуст > recipient удалён с диска */
-                remove_recipient_at_index(i);
+                remove_recipient_at_index(st, i);
                 continue;
             }
         }

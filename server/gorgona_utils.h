@@ -121,7 +121,28 @@ typedef struct {
     uint64_t max_alert_id;
 } StorageCtx;
 
-extern StorageCtx g_storage;
+/* Shard infrastructure (Phase 6). Each shard owns a full StorageCtx; a
+ * recipient always lives in the shard selected by its pubkey hash, so all
+ * mutations on one key serialize on that shard's queue without locks.
+ * M is fixed at startup; changing M means restart + reload from disk. */
+#define MAX_SHARDS 8
+typedef struct {
+    StorageCtx storage;
+} ShardCtx;
+
+extern ShardCtx g_shards[MAX_SHARDS];
+extern int g_num_shards;              /* set once at startup (config) */
+void shards_init(int num_shards);     /* clamps to [1, MAX_SHARDS] */
+int shard_index_for_hash(const unsigned char *hash);
+
+/* Max alert id across all shards (atomic CAS-max when shards go parallel). */
+/* Legacy alias: sites that still assume single-shard layout. Every use here
+ * must be converted to a shard loop before g_num_shards > 1 is allowed
+ * (Phase 6b gate). */
+#define g_storage (g_shards[0].storage)
+
+uint64_t storage_get_max_alert_id(void);
+void storage_bump_max_alert_id(uint64_t id);
 /* Connection state: sockets and their subscriber records.
  * Heap arrays sized at startup (config max_clients, capped by RLIMIT_NOFILE);
  * slots are handed out through a free-list stack. client_sockets[i]==0
@@ -226,7 +247,7 @@ int find_alert_index_by_id(const Recipient *rec, uint64_t target_id);
 
 /* cleanup */
 void cleanup_subscriber(int index);
-void remove_recipient_at_index(int index);
+void remove_recipient_at_index(StorageCtx *st, int index);
 void run_global_maintenance(void);
 
 #endif /* GORGONA_UTILS_H */
