@@ -49,12 +49,13 @@ CLIENT_CORE_OBJ := $(filter-out client/gorgona.client.o, $(CLIENT_OBJ))
 TEST_CONFIG_OBJ       := test/test_config.o $(CLIENT_CORE_OBJ)
 TEST_ALERT_LISTEN_OBJ := test/test_alert_listen.o $(CLIENT_CORE_OBJ)
 TEST_GORGONA_OBJ      := test/test_gorgona.o $(CLIENT_CORE_OBJ)
+BENCH_OBJ             := test/bench_send.o $(CLIENT_CORE_OBJ)
 
 TEST_EXEC := test/test_config test/test_alert_listen test/test_gorgona
 
 # --- Build Rules ---
 
-.PHONY: all clean rebuild test deb-changelog build-packages
+.PHONY: all clean rebuild test bench deb-changelog build-packages
 
 all: gorgona gorgonad
 
@@ -97,6 +98,11 @@ test/test_alert_listen: $(TEST_ALERT_LISTEN_OBJ)
 
 test/test_gorgona: $(TEST_GORGONA_OBJ)
 	$(CC) $(TEST_GORGONA_OBJ) -o $@ $(TEST_LDFLAGS)
+
+# Load generator / permutation replay tool (manual runs, not in `make test`)
+bench: test/bench_send
+test/bench_send: $(BENCH_OBJ)
+	$(CC) $(BENCH_OBJ) -o $@ $(TEST_LDFLAGS) -pthread
 
 # --- Packaging and changelogs ---
 deb-changelog:
