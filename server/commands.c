@@ -71,7 +71,7 @@ static void process_get_chain_sample(int i, char *buffer) {
     int limit = atoi(limit_str);
     size_t hlen;
     unsigned char *raw_hash = base64_decode(hash_b64, &hlen);
-    Recipient *rec = find_recipient(raw_hash);
+    const Recipient *rec = storage_find_chain(raw_hash);
 
     if (rec && rec->count > 0) {
         char resp[4096]; /* 4 KB is enough for ~100 hashes */
@@ -116,7 +116,7 @@ static void process_chain_sample(int i, char *buffer) {
         free(rest);
         return;
     }
-    Recipient *rec = find_recipient(raw_hash);
+    const Recipient *rec = storage_find_chain(raw_hash);
     if (!rec || rec->count == 0) { 
         free(raw_hash); 
         free(rest); 
@@ -162,7 +162,7 @@ static void process_chain_sample(int i, char *buffer) {
             last_range_sync[range_idx] = logical_now;
             range_idx = (range_idx + 1) % 64;
             /* просим Range Sync. Дедупликация по ID
-              (return -4 в add_alert) и backfill-логика сами разберутся.  */
+              (return -4 в storage_add_alert) и backfill-логика сами разберутся.  */
             char req[512];
             int req_len = snprintf(req, sizeof(req), "SYNC_RANGE|%s|%" PRIu64, hash_b64, ancestor_id);
             enqueue_message(i, req, (size_t)req_len);
@@ -212,17 +212,7 @@ static void process_chain_sample(int i, char *buffer) {
                  * Так как расхождение превысило окно max_alerts, наша локальная
                  * ветка необратимо повреждена. Очищаем её перед скачиванием эталона,
                  * чтобы входящие алерты от донора не отбрасывались как дубликаты! */
-                if (rec) {
-                    for (int j = 0; j < rec->count; j++) {
-                        free_alert(&rec->alerts[j]);
-                    }
-                    rec->count = 0;
-                    rec->last_hash = 0;
-                    rec->waste_count = 0;
-                    if (use_disk_db) {
-                        alert_db_sync(rec);
-                    }
-                }
+                storage_reset_chain(raw_hash);
                 char req[512];
                 int req_len = snprintf(req, sizeof(req), "SYNC_REC|%s", hash_b64);
                 enqueue_message(i, req, (size_t)req_len);
@@ -244,7 +234,7 @@ static void process_sync_range(int i, char *buffer) {
     uint64_t start_id = strtoull(id_str, NULL, 10);
     size_t hlen;
     unsigned char *raw_hash = base64_decode(hash_b64, &hlen);
-    Recipient *rec = find_recipient(raw_hash);
+    const Recipient *rec = storage_find_chain(raw_hash);
 
     if (rec) {
         int sent = 0;
@@ -274,7 +264,7 @@ static void process_sync_rec(int i, char *buffer) {
     size_t hlen;
     unsigned char *raw_hash = base64_decode(hash_b64, &hlen);
     if (!raw_hash) return;
-    Recipient *rec = find_recipient(raw_hash);
+    const Recipient *rec = storage_find_chain(raw_hash);
     if (rec) {
         for (int j = 0; j < rec->count; j++) {
             send_alert_to_peer(i, rec->hash, &rec->alerts[j]);
@@ -333,7 +323,7 @@ void mesh_request_chain_sync(int sub_index) {
 
 /*
  * Handles the "SEND|" command logic.
- * Updated to use the insertion index from add_alert for precise notification.
+ * Updated to use the insertion index from storage_add_alert for precise notification.
  */
 static void process_send(int i, char *buffer) {
     Subscriber *sub = &g_conn.subscribers[i];
@@ -377,12 +367,12 @@ static void process_send(int i, char *buffer) {
     time_t expire_at = atol(expire_at_str);
 
     /* Capture insertion index (res >= 0) */
-    int res = add_alert(pubkey_hash, unlock_at, expire_at, base64_text,
+    int res = storage_add_alert(pubkey_hash, unlock_at, expire_at, base64_text,
                         base64_encrypted_key, base64_iv, base64_tag,
                         sd, 0, 0, 1, 0, 0); // <-- 0, 0 для remote хешей
 
     if (res >= 0) {
-        Recipient *rec = find_recipient(pubkey_hash);
+        const Recipient *rec = storage_find_chain(pubkey_hash);
         if (rec && res < rec->count) {
             Alert *new_a = &rec->alerts[res];
             uint64_t assigned_id = new_a->id;
@@ -478,7 +468,7 @@ static void process_listen(int i, char *buffer) {
 
     sub->mode = sub_mode;
     if (sub_mode != MODE_NEW) {
-        send_current_alerts(i, sub_mode, sub->pubkey_hash, count);
+        storage_snapshot_for_sub(i, sub_mode, sub->pubkey_hash, count);
     }
     
     char sub_msg[256];
@@ -553,7 +543,7 @@ static void process_subscribe(int i, char *buffer) {
     }
 
     if (sub_mode != MODE_NEW) {
-        send_current_alerts(i, sub_mode, sub->pubkey_hash, count);
+        storage_snapshot_for_sub(i, sub_mode, sub->pubkey_hash, count);
     }
     
     enqueue_message(i, "Subscription updated", 20);
@@ -694,7 +684,7 @@ static void process_repl(int i, char *buffer) {
         unsigned char *ph = base64_decode(hash_b64, &h_len);
         if (ph && h_len == PUBKEY_HASH_LEN) {
             
-            int res = add_alert(ph, atol(unlock_str), atol(expire_str), text_b64, key_b64, iv_b64, tag_b64, 
+            int res = storage_add_alert(ph, atol(unlock_str), atol(expire_str), text_b64, key_b64, iv_b64, tag_b64, 
                                 sub->sock, original_id, c_at, incoming_active, 
                                 remote_prev_hash, remote_curr_hash);
             /* ====== ОБНОВЛЕНИЕ СКОРОСТИ МЕША ====== */
@@ -704,7 +694,7 @@ static void process_repl(int i, char *buffer) {
                 mesh_update_speed(sub->ip_address, repl_bytes, 0.0);
             }
             /* ====================================== */
-            Recipient *rec = find_recipient(ph);
+            const Recipient *rec = storage_find_chain(ph);
             if (rec) {
                 for (int j = 0; j < rec->count; j++) {
                     if (rec->alerts[j].id == original_id) {
@@ -728,25 +718,19 @@ static void process_repl(int i, char *buffer) {
                                         unsigned char *t_pub = base64_decode(t_pub_b64, &t_pub_len);
                                         if (t_pub && verify_id_signature(victim_id, t_pub, t_pub_len, t_sig_b64) == 0) {
                                             /* Подпись верна! Гасим жертву в локальной памяти и на диске */
-                                            for (int v = 0; v < rec->count; v++) {
-                                                if (rec->alerts[v].id == victim_id && rec->alerts[v].active) {
-                                                    rec->alerts[v].active = 0;
-                                                    alert_db_deactivate_alert(&rec->alerts[v]);
-                                                    rec->waste_count++;
-                                                    log_event("INFO", sub->sock, sub->ip_address, sub->port, 
-                                                              "P2P: Alert %" PRIu64 " killed by tombstone %" PRIu64, 
-                                                              victim_id, original_id);
-                                                    /* оповещаем клиентов */
-                                                    char notify_cmd[64];
-                                                    int n_len = snprintf(notify_cmd, sizeof(notify_cmd), "REVOKE|%" PRIu64, victim_id);
-                                                    for (int s = 0; s < max_clients; s++) {
-                                                        if (g_conn.client_sockets[s] > 0 && g_conn.subscribers[s].type == SUB_TYPE_CLIENT) {
-                                                            if (g_conn.subscribers[s].pubkey_hash[0] == '\0' || strcmp(g_conn.subscribers[s].pubkey_hash, hash_b64) == 0) {
-                                                                enqueue_message(s, notify_cmd, (size_t)n_len);
-                                                            }
+                                            if (storage_revoke_victim(ph, victim_id)) {
+                                                log_event("INFO", sub->sock, sub->ip_address, sub->port, 
+                                                          "P2P: Alert %" PRIu64 " killed by tombstone %" PRIu64, 
+                                                          victim_id, original_id);
+                                                /* оповещаем клиентов */
+                                                char notify_cmd[64];
+                                                int n_len = snprintf(notify_cmd, sizeof(notify_cmd), "REVOKE|%" PRIu64, victim_id);
+                                                for (int s = 0; s < max_clients; s++) {
+                                                    if (g_conn.client_sockets[s] > 0 && g_conn.subscribers[s].type == SUB_TYPE_CLIENT) {
+                                                        if (g_conn.subscribers[s].pubkey_hash[0] == '\0' || strcmp(g_conn.subscribers[s].pubkey_hash, hash_b64) == 0) {
+                                                            enqueue_message(s, notify_cmd, (size_t)n_len);
                                                         }
                                                     }
-                                                    break;
                                                 }
                                             }
                                         } else {
@@ -785,9 +769,7 @@ static void process_repl(int i, char *buffer) {
                         
                         if (res >= 0 || res == -4) {
                             if (!incoming_active && a->active) {
-                                a->active = 0;
-                                alert_db_deactivate_alert(a);
-                                rec->waste_count++;
+                                storage_revoke_victim(ph, original_id);
                                 if (abs((int)(time(NULL) - c_at)) < 120) {
                                     broadcast_replication(ph, a, sub->sock);
                                 }
@@ -1020,20 +1002,13 @@ static void process_revoke(int i, char *buffer) {
         enqueue_message(i, "Error: Invalid signature", 23);
         free(pub_raw); free(calc_hash_b64); free(rest); return;
     }
-    Recipient *rec = find_recipient(calculated_hash);
+    const Recipient *rec = storage_find_chain(calculated_hash);
     if (!rec) {
         enqueue_message(i, "Error: Alert history not found", 30);
         free(pub_raw); free(calc_hash_b64); free(rest); return;
     }
     /* 3. Гасим целевой алерт локально (если он есть в памяти) */
-    for (int j = 0; j < rec->count; j++) {
-        if (rec->alerts[j].id == target_id) {
-            rec->alerts[j].active = 0;
-            alert_db_deactivate_alert(&rec->alerts[j]);
-            rec->waste_count++;
-            break;
-        }
-    }
+    storage_revoke_victim(calculated_hash, target_id);
     /* 4. EVENT-SOURCING: Упаковываем открытое доказательство отзыва в полезную нагрузку Tombstone */
     char tombstone_payload[2048]; 
     snprintf(tombstone_payload, sizeof(tombstone_payload), "TOMBSTONE|%" PRIu64 "|%s|%s", 
@@ -1047,7 +1022,7 @@ static void process_revoke(int i, char *buffer) {
     time_t logical_now = get_cluster_logical_time();
     /* 5. Вставляем Tombstone в САМЫЙ ХВОСТ ЦЕПИ как новое событие!
      * Это меняет last_hash и гарантирует синхронизацию даже после выхода из офлайна */
-    int res = add_alert(calculated_hash, logical_now, logical_now + max_alert_ttl, 
+    int res = storage_add_alert(calculated_hash, logical_now, logical_now + max_alert_ttl, 
                         b64_text, dummy_key, dummy_iv, dummy_tag,
                         sub->sock, tombstone_id, logical_now, 1, 0, 0);
     if (res >= 0 && res < rec->count) {
@@ -1101,7 +1076,7 @@ static void process_sync_chain(int i, char *buffer) {
     uint64_t remote_last_id   = strtoull(id_str, NULL, 10);
     uint64_t remote_last_hash = strtoull(hash_str, NULL, 10);
     int remote_count = (count_str) ? atoi(count_str) : -1;
-    Recipient *rec = find_recipient(raw_hash);
+    const Recipient *rec = storage_find_chain(raw_hash);
     if (rec && rec->count > 0) {
         Alert *my_last = &rec->alerts[rec->count - 1];
         /* 1. Tip matches */

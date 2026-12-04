@@ -186,7 +186,7 @@ void free_alert(Alert *alert) {
     alert->active_ptr = NULL;
 }
 
-Recipient *find_recipient(const unsigned char *hash) {
+static Recipient *find_recipient(const unsigned char *hash) {
     if (!hash) return NULL;
     for (int i = 0; i < g_storage.recipient_count; i++) {
         if (memcmp(g_storage.recipients[i].hash, hash, PUBKEY_HASH_LEN) == 0) {
@@ -194,6 +194,40 @@ Recipient *find_recipient(const unsigned char *hash) {
         }
     }
     return NULL;
+}
+
+const Recipient *storage_find_chain(const unsigned char *hash) {
+    return find_recipient(hash);
+}
+
+void storage_reset_chain(const unsigned char *pubkey_hash) {
+    Recipient *rec = find_recipient(pubkey_hash);
+    if (!rec) return;
+    for (int j = 0; j < rec->count; j++) {
+        free_alert(&rec->alerts[j]);
+    }
+    rec->count = 0;
+    rec->last_hash = 0;
+    rec->waste_count = 0;
+    if (use_disk_db) {
+        alert_db_sync(rec);
+    }
+}
+
+/* Single mutation point for revokes: deactivate the victim alert in its
+ * chain and on disk. Returns 1 when an active alert was deactivated. */
+int storage_revoke_victim(const unsigned char *pubkey_hash, uint64_t victim_id) {
+    Recipient *rec = find_recipient(pubkey_hash);
+    if (!rec) return 0;
+    for (int j = 0; j < rec->count; j++) {
+        if (rec->alerts[j].id == victim_id && rec->alerts[j].active) {
+            rec->alerts[j].active = 0;
+            alert_db_deactivate_alert(&rec->alerts[j]);
+            rec->waste_count++;
+            return 1;
+        }
+    }
+    return 0;
 }
 
 Recipient *add_recipient(const unsigned char *hash) {
@@ -511,7 +545,7 @@ static int add_alert_impl(const unsigned char *pubkey_hash, time_t unlock_at, ti
 }
 
 /* Public entry point: times the insertion and tracks ingest outcomes */
-int add_alert(const unsigned char *pubkey_hash, time_t unlock_at, time_t expire_at,
+int storage_add_alert(const unsigned char *pubkey_hash, time_t unlock_at, time_t expire_at,
               char *base64_text, char *base64_encrypted_key, char *base64_iv, char *base64_tag,
               int client_fd, uint64_t forced_id, time_t forced_create_at, int is_active,
               uint64_t remote_prev_hash, uint64_t remote_curr_hash) {
@@ -597,7 +631,7 @@ void notify_subscribers(const unsigned char *pubkey_hash, Alert *new_alert) {
  * @param pubkey_hash_b64_filter Optional filter for a specific recipient.
  * @param count Maximum number of historical alerts to send (used in MODE_LAST and counted MODE_ALL).
  */
-void send_current_alerts(int sub_index, int mode, const char *pubkey_hash_b64_filter, int count) {
+void storage_snapshot_for_sub(int sub_index, int mode, const char *pubkey_hash_b64_filter, int count) {
     time_t now = time(NULL);
     for (int r = 0; r < g_storage.recipient_count; ) {
         Recipient *rec = &g_storage.recipients[r];
