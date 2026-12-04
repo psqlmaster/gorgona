@@ -102,18 +102,45 @@ static void core_wake_conn_if_needed(void) {
     }
 }
 
-static void core_dispatch_locked(int slot, int fd, char *data) {
+void srv_enter(void) { SRV_LOCK(); }
+void srv_leave(void) { SRV_UNLOCK(); }
+
+void request_close(int i) {
+    if (i < 0 || i >= max_clients) return;
     SRV_LOCK();
-    /* Generation check under the lock: the slot may have been recycled. */
-    if (slot >= 0 && slot < max_clients && g_conn.client_sockets[slot] == fd)
-        handle_command(slot, data);
+    if (g_conn.client_sockets[i] > 0)
+        g_conn.subscribers[i].close_requested = true;
     SRV_UNLOCK();
+}
+
+/* Phase 6b dispatch: validate the slot generation and snapshot the subscriber
+ * under SRV, then run the handler with NO conn lock held. Storage-scoped
+ * frames additionally hold their shard mutex (order SHARD -> SRV). Handlers
+ * read the shadow via sub_ctx(); writes go through srv_enter() sections. */
+static void core_dispatch_locked(int slot, int fd, char *data) {
+    Subscriber shadow;
+    SRV_LOCK();
+    if (slot < 0 || slot >= max_clients || g_conn.client_sockets[slot] != fd) {
+        /* Slot recycled between framing and dispatch: stale event. */
+        log_event("DEBUG", -1, NULL, 0, "stale event dropped slot=%d fd=%d", slot, fd);
+        SRV_UNLOCK();
+        return;
+    }
+    shadow = g_conn.subscribers[slot];
+    SRV_UNLOCK();
+
+    int s = route_shard_for_frame(data, strlen(data));
+    sub_set_shadow(&shadow);
+    if (s >= 0) shard_lock(s);
+    handle_command(slot, data);
+    if (s >= 0) shard_unlock(s);
+    sub_set_shadow(NULL);
 }
 
 void cleanup_subscriber(int index) {
     SRV_LOCK();
     int sd = g_conn.client_sockets[index];
-    if (sd <= 0) return;
+    if (sd <= 0) { SRV_UNLOCK(); return; }   /* never leak the lock on early exit */
     log_event("DEBUG", sd, g_conn.subscribers[index].ip_address, g_conn.subscribers[index].port,
               "cleanup_subscriber: type=%d auth=%d",
               g_conn.subscribers[index].type, g_conn.subscribers[index].auth_state);
@@ -212,11 +239,12 @@ void enqueue_message(int sub_index, const char *msg, size_t msg_len) {
     size_t total_payload_size = sizeof(uint32_t) + msg_len;
     
     OutBuffer *new_buf = malloc(sizeof(OutBuffer));
-    if (!new_buf) return;
+    if (!new_buf) { SRV_UNLOCK(); return; }
 
     new_buf->data = malloc(total_payload_size);
     if (!new_buf->data) {
         free(new_buf);
+        SRV_UNLOCK();
         return;
     }
 
@@ -249,9 +277,9 @@ void enqueue_text_only(int sub_index, const char *msg, size_t msg_len) {
     if (sub_index < 0 || sub_index >= max_clients || g_conn.client_sockets[sub_index] <= 0) return;
     SRV_LOCK();
     OutBuffer *new_buf = malloc(sizeof(OutBuffer));
-    if (!new_buf) return;
+    if (!new_buf) { SRV_UNLOCK(); return; }
     new_buf->data = malloc(msg_len);
-    if (!new_buf->data) { free(new_buf); return; }
+    if (!new_buf->data) { free(new_buf); SRV_UNLOCK(); return; }
     memcpy(new_buf->data, msg, msg_len);
     new_buf->len = msg_len;
     new_buf->pos = 0;
@@ -269,7 +297,15 @@ void enqueue_text_only(int sub_index, const char *msg, size_t msg_len) {
 /**
  * Handle outgoing data for a specific client.
  */
+static void process_out_locked(int sub_index, int sd);
+
 void process_out(int sub_index, int sd) {
+    SRV_LOCK();
+    process_out_locked(sub_index, sd);
+    SRV_UNLOCK();
+}
+
+static void process_out_locked(int sub_index, int sd) {
     OutBuffer *head = g_conn.subscribers[sub_index].out_head;
     Subscriber *sub = &g_conn.subscribers[sub_index];
 
@@ -606,7 +642,8 @@ static void handle_text_line(int i, Subscriber *sub, int sd) {
                                                       dbg_locked, dbg_normal_live, live_alerts);
                                             /* Per-recipient breakdown (только если log_level debug) */
                                             if (log_level[0] == 'd' || log_level[0] == 'D') {
-                                                for (int sh = 0; sh < g_num_shards; sh++)
+                                                for (int sh = 0; sh < g_num_shards; sh++) {
+                                                shard_lock(sh);
                                                 for (int r = 0; r < g_shards[sh].storage.recipient_count; r++) {
                                                     StorageCtx *st = &g_shards[sh].storage;
                                                     Recipient *rec = &st->recipients[r];
@@ -638,6 +675,8 @@ static void handle_text_line(int i, Subscriber *sub, int sd) {
                                                               rec->count > 0 ? rec->alerts[rec->count-1].id : 0);
                                                     if (h_b64) free(h_b64);
                                                 }
+                                                shard_unlock(sh);
+                                              }
 }
 
                                             /* 4. Formatting of Time Stamps (Cluster Pulse Time) */
@@ -889,18 +928,43 @@ static int readlen_byte(int i, Subscriber *sub, int sd, char byte) {
     return RL_NEXT;
 }
 
+/* Returns true when the frame was consumed (handled inline or queued),
+ * false when the target queue is full and delivery must be retried. */
+static bool deliver_frame(int i, int sd, Subscriber *sub) {
+    if (strncmp(sub->in_buffer, "AUTH|", 5) == 0) {
+        SRV_LOCK();
+        handle_command(i, sub->in_buffer);
+        SRV_UNLOCK();
+        free(sub->in_buffer);
+        sub->in_buffer = NULL;
+        sub->read_state = READ_LEN;
+        sub->in_pos = 0;
+        return true;
+    }
+    int s = route_shard_for_frame(sub->in_buffer, sub->expected_msg_len);
+    int qidx = (s >= 0 ? s : 0) % core_n;
+    if (evq_push_at(qidx, EV_BINARY_FRAME, i, sd,
+                    (unsigned char *)sub->in_buffer,
+                    sub->expected_msg_len) != 0) {
+        return false;
+    }
+    sub->in_buffer = NULL;
+    sub->read_state = READ_LEN;
+    sub->in_pos = 0;
+    return true;
+}
+
 static void process_client_input(int i, int sd, int server_fd) {
     Subscriber *sub = &g_conn.subscribers[i];
 
+    /* Route a completed frame: AUTH is conn-owned and must be applied
+     * before any later frame of this connection is seen by a worker, so it
+     * runs inline under SRV. Storage frames go to their shard queue. */
     /* Backpressure retry: a previously assembled frame waits for queue space. */
     if (sub->frame_pending) {
-        if (evq_push_at(i % core_n, EV_BINARY_FRAME, i, sd,
-                        (unsigned char *)sub->in_buffer, sub->expected_msg_len) != 0)
+        if (!deliver_frame(i, sd, sub))
             return;
-        sub->in_buffer = NULL;
         sub->frame_pending = false;
-        sub->read_state = READ_LEN;
-        sub->in_pos = 0;
     }
 
     /* One pass consumes buffered bytes; the socket is read at most once
@@ -1093,17 +1157,12 @@ static void process_client_input(int i, int sd, int server_fd) {
             }
             if (sub->in_pos >= (size_t)sub->expected_msg_len) {
                 sub->in_buffer[sub->expected_msg_len] = '\0';
-                if (evq_push_at(i % core_n, EV_BINARY_FRAME, i, sd,
-                                (unsigned char *)sub->in_buffer,
-                                sub->expected_msg_len) != 0) {
+                if (!deliver_frame(i, sd, sub)) {
                     /* Queue full: keep the frame, stop reading this socket,
                      * retry on the next pass. Data is never dropped. */
                     sub->frame_pending = true;
                     return;
                 }
-                sub->in_buffer = NULL;
-                sub->read_state = READ_LEN;
-                sub->in_pos = 0;
                 continue;  /* next frame may already sit in rb */
             }
             return;  /* payload incomplete, wait for next select */
@@ -1266,9 +1325,11 @@ void run_server(int server_fd) {
                       max_message_size / (1024 * 1024), max_clients,
                       sync_interval, log_level, vacuum_threshold);
 
+            SRV_UNLOCK();   /* storage access below: SHARD->SRV order */
             /* --- Force vacuum pass after reload (new threshold / disk bloat) --- */
             if (use_disk_db && storage_total_recipients() > 0) {
-                for (int sh = 0; sh < g_num_shards; sh++)
+                for (int sh = 0; sh < g_num_shards; sh++) {
+                shard_lock(sh);
                 for (int r = 0; r < g_shards[sh].storage.recipient_count; r++) {
                     StorageCtx *st = &g_shards[sh].storage;
                     Recipient *rec = &st->recipients[r];
@@ -1297,8 +1358,9 @@ void run_server(int server_fd) {
                         alert_db_sync(rec);
                     }
                 }
+                shard_unlock(sh);
+                }
             }
-            SRV_UNLOCK();
         }
 
         SRV_LOCK();
@@ -1344,9 +1406,7 @@ void run_server(int server_fd) {
         SRV_UNLOCK();
 
         int n_evs = epoll_wait(g_epfd, evs, 512, timeout_ms);
-        SRV_LOCK();
         if (n_evs < 0) {
-            SRV_UNLOCK();
             if (errno == EINTR) continue;
             log_event("ERROR", -1, NULL, 0, "epoll_wait error: %s", strerror(errno));
             continue;
@@ -1380,7 +1440,10 @@ void run_server(int server_fd) {
             }
         }
 
-        /* Handle new incoming connections (drain the accept queue). */
+        /* Handle new incoming connections (drain the accept queue).
+         * Slot initialization is conn-owned but visible to workers via
+         * client_sockets, so it runs under SRV. */
+        SRV_LOCK();
         for (int k = 0; k < n_evs; k++) {
             if (evs[k].data.fd != server_fd) continue;
             for (;;) {
@@ -1446,6 +1509,7 @@ void run_server(int server_fd) {
                 }
             }
         }
+        SRV_UNLOCK();
 
         /* Process client activity for every reported descriptor. */
         for (int k = 0; k < n_evs; k++) {
@@ -1462,8 +1526,18 @@ void run_server(int server_fd) {
             if (evs[k].events & (EPOLLIN | EPOLLERR | EPOLLHUP)) {
                 process_client_input(i, sd, server_fd);
             }
+            /* Deferred disconnect requested by a core handler. */
+            if (g_conn.client_sockets[i] > 0 && g_conn.subscribers[i].close_requested)
+                cleanup_subscriber(i);
         }
 
-        SRV_UNLOCK();
+        /* Paused frames (queue was full) must retry even when their socket
+         * stays silent: the client is waiting for OUR reply, so no epoll
+         * event will ever arrive to wake this up. timeout_ms is pinned to
+         * 10ms while any frame is pending, making this sweep cheap. */
+        for (int i = 0; i < max_clients; i++) {
+            if (g_conn.subscribers[i].frame_pending && g_conn.client_sockets[i] > 0)
+                process_client_input(i, g_conn.client_sockets[i], server_fd);
+        }
     }
 }

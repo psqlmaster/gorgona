@@ -110,6 +110,7 @@ static int build_prometheus_payload(char *buf, size_t max_len) {
     time_t oldest_ts = 0;
 
     for (int sh = 0; sh < g_num_shards; sh++) {
+      shard_lock(sh);
       StorageCtx *st = &g_shards[sh].storage;
       for (int r = 0; r < st->recipient_count; r++) {
         db_bytes += st->recipients[r].used_size;
@@ -122,6 +123,7 @@ static int build_prometheus_payload(char *buf, size_t max_len) {
             }
         }
       }
+      shard_unlock(sh);
     }
 
     pos += snprintf(buf + pos, max_len - pos,

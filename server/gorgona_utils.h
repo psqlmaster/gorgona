@@ -92,6 +92,8 @@ typedef struct {
     /* Last event mask registered with epoll for this fd (interest cache). */
     uint32_t ep_events;
     bool close_after_send;
+    /* Core handlers ask for disconnect via flag; only the conn thread frees. */
+    bool close_requested;
     struct MeshNode *node_ptr;
 } Subscriber;
 
@@ -134,6 +136,30 @@ extern ShardCtx g_shards[MAX_SHARDS];
 extern int g_num_shards;              /* set once at startup (config) */
 void shards_init(int num_shards);     /* clamps to [1, MAX_SHARDS] */
 int shard_index_for_hash(const unsigned char *hash);
+
+/* --- Phase 6b lock infrastructure ------------------------------------- */
+/* Global order: SHARD(s) -> SRV. Never take a shard lock while holding SRV. */
+extern pthread_mutex_t g_shard_locks[MAX_SHARDS];
+static inline void shard_lock(int s)   { pthread_mutex_lock(&g_shard_locks[s]); }
+static inline void shard_unlock(int s) { pthread_mutex_unlock(&g_shard_locks[s]); }
+
+/* conn/mesh lock (recursive), exported from server_handler for self-locking
+ * primitives and short critical sections in handlers. */
+void srv_enter(void);
+void srv_leave(void);
+
+/* Queue routing: recipient-hash shard for storage commands, -1 for conn/mesh
+ * slow-path frames (AUTH/MGMT/SYNC/LISTEN/...). */
+int route_shard_for_frame(const char *buf, size_t len);
+
+/* Handler view of the subscriber: a private shadow snapshot while dispatched
+ * on a core worker, the live struct on the conn thread. Read-only by
+ * convention; writes must go through srv_enter() on &g_conn.subscribers[i]. */
+void sub_set_shadow(Subscriber *s);
+Subscriber *sub_ctx(int i);
+
+/* Deferred disconnect request from core handlers (conn thread performs it). */
+void request_close(int i);
 
 /* Max alert id across all shards (atomic CAS-max when shards go parallel). */
 int storage_total_recipients(void);   /* sum across shards */

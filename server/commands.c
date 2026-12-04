@@ -97,7 +97,7 @@ static void process_get_chain_sample(int i, char *buffer) {
  * Также увеличена глубина поиска ancestor.
  */
 static void process_chain_sample(int i, char *buffer) {
-    Subscriber *sub = &g_conn.subscribers[i];
+    Subscriber *sub = sub_ctx(i);
     char *rest = strdup(buffer + 13);
     if (!rest) return;
     char *hash_b64   = strtok(rest, "|");
@@ -297,10 +297,13 @@ void mesh_request_chain_sync(int sub_index) {
         return;
     }
     last_global_request = now;
+    srv_enter();
     chain_sync_in_progress = true;
     chain_sync_started_at  = now;
     chain_sync_owner_fd    = g_conn.subscribers[sub_index].sock;
-    for (int sh = 0; sh < g_num_shards; sh++)
+    srv_leave();
+    for (int sh = 0; sh < g_num_shards; sh++) {
+    shard_lock(sh);
     for (int r = 0; r < g_shards[sh].storage.recipient_count; r++) {
         StorageCtx *st = &g_shards[sh].storage;
         Recipient *rec = &st->recipients[r];
@@ -316,6 +319,8 @@ void mesh_request_chain_sync(int sub_index) {
         enqueue_message(sub_index, sync_cmd, (size_t)len);
         free(hash_b64);
     }
+    shard_unlock(sh);
+    }
     /* Global MaxID Nudge */
     uint64_t my_max = get_max_alert_id();
     char nudge[64];
@@ -328,7 +333,7 @@ void mesh_request_chain_sync(int sub_index) {
  * Updated to use the insertion index from storage_add_alert for precise notification.
  */
 static void process_send(int i, char *buffer) {
-    Subscriber *sub = &g_conn.subscribers[i];
+    Subscriber *sub = sub_ctx(i);
     int sd = sub->sock;
 
     char *rest = strdup(buffer + 5);
@@ -425,7 +430,7 @@ static void process_send(int i, char *buffer) {
  * Handles the "LISTEN|" command logic
  */
 static void process_listen(int i, char *buffer) {
-    Subscriber *sub = &g_conn.subscribers[i];
+    Subscriber *sub = sub_ctx(i);
     char *rest = strdup(buffer + 7);
     if (!rest) return;
 
@@ -463,12 +468,17 @@ static void process_listen(int i, char *buffer) {
 
     if (pubkey_hash_b64 && strlen(pubkey_hash_b64) > 0) {
         trim_string(pubkey_hash_b64);
+        srv_enter();
+        strncpy(g_conn.subscribers[i].pubkey_hash, pubkey_hash_b64, sizeof(sub->pubkey_hash) - 1);
+        srv_leave();
         strncpy(sub->pubkey_hash, pubkey_hash_b64, sizeof(sub->pubkey_hash) - 1);
     } else {
+        srv_enter(); g_conn.subscribers[i].pubkey_hash[0] = '\0'; srv_leave();
         sub->pubkey_hash[0] = '\0';
     }
 
-    sub->mode = sub_mode;
+    srv_enter(); g_conn.subscribers[i].mode = sub_mode; srv_leave();
+    sub->mode = sub_mode;   /* shadow copy for the snapshot below */
     if (sub_mode != MODE_NEW) {
         storage_snapshot_for_sub(i, sub_mode, sub->pubkey_hash, count);
     }
@@ -484,7 +494,7 @@ static void process_listen(int i, char *buffer) {
  * Handles the legacy "SUBSCRIBE " command logic
  */
 static void process_subscribe(int i, char *buffer) {
-    Subscriber *sub = &g_conn.subscribers[i];
+    Subscriber *sub = sub_ctx(i);
     char *rest = strdup(buffer + 10);
     if (!rest) return;
 
@@ -534,13 +544,18 @@ static void process_subscribe(int i, char *buffer) {
         return;
     }
 
+    srv_enter(); g_conn.subscribers[i].mode = sub_mode; srv_leave();
     sub->mode = sub_mode;
     
     /* If the hash is empty (between ||), the subscription applies to all keys */
     if (pubkey_hash_b64 && strlen(pubkey_hash_b64) > 0) {
         trim_string(pubkey_hash_b64);
+        srv_enter();
+        strncpy(g_conn.subscribers[i].pubkey_hash, pubkey_hash_b64, sizeof(sub->pubkey_hash) - 1);
+        srv_leave();
         strncpy(sub->pubkey_hash, pubkey_hash_b64, sizeof(sub->pubkey_hash) - 1);
     } else {
+        srv_enter(); g_conn.subscribers[i].pubkey_hash[0] = '\0'; srv_leave();
         sub->pubkey_hash[0] = '\0';
     }
 
@@ -558,7 +573,7 @@ static void process_subscribe(int i, char *buffer) {
  * Updated to trigger Hash Chain Sync immediately for Peers.
  */
 static void process_auth(int i, char *buffer) {
-    Subscriber *sub = &g_conn.subscribers[i];
+    Subscriber *sub = sub_ctx(i);
     char *copy = strdup(buffer + 5); /* Skip "AUTH|" */
     if (!copy) return;
 
@@ -655,7 +670,7 @@ static void process_auth(int i, char *buffer) {
 static void process_repl(int i, char *buffer) {
     struct timeval start_tv;
     gettimeofday(&start_tv, NULL);
-    Subscriber *sub = &g_conn.subscribers[i];
+    Subscriber *sub = sub_ctx(i);
     if (sub->auth_state != AUTH_OK) return;
     size_t repl_bytes = strlen(buffer);
     char *rest = strdup(buffer + 5);
@@ -801,7 +816,7 @@ static void process_repl(int i, char *buffer) {
  * Updated to transfer both active and inactive alerts to ensure MaxID consistency.
  */
 static void process_sync(int i, char *buffer) {
-    Subscriber *sub = &g_conn.subscribers[i];
+    Subscriber *sub = sub_ctx(i);
     if (sub->auth_state != AUTH_OK) return;
     uint64_t last_id = strtoull(buffer + 5, NULL, 10);
     /* [FIX] Защита от дублирования SYNC-запросов (Anti-Flood) */
@@ -825,7 +840,8 @@ static void process_sync(int i, char *buffer) {
         last_sync_time[i] = now;
     }
     int count = 0;
-    for (int sh = 0; sh < g_num_shards; sh++)
+    for (int sh = 0; sh < g_num_shards; sh++) {
+    shard_lock(sh);
     for (int r = 0; r < g_shards[sh].storage.recipient_count; r++) {
         StorageCtx *st = &g_shards[sh].storage;
         Recipient *rec = &st->recipients[r];
@@ -839,6 +855,8 @@ static void process_sync(int i, char *buffer) {
                 count++;
             }
         }
+    }
+    shard_unlock(sh);
     }
     log_event("INFO", sub->sock, sub->ip_address, sub->port, 
               "Sync completed: %d alerts transferred to peer (ID > %" PRIu64 ")", 
@@ -866,7 +884,7 @@ void send_mgmt_command(int sub_index, const char *cmd_plain) {
  * Features: Silent Auto-discovery, Port Correction, and Continuous Anti-Entropy.
  */
 static void process_mgmt_frame(int sub_index, char *frame) {
-    Subscriber *sub = &g_conn.subscribers[sub_index];
+    Subscriber *sub = sub_ctx(sub_index);
     
     char *iv_b64 = strtok(frame, "|");
     char *tag_b64 = strtok(NULL, "|");
@@ -923,7 +941,9 @@ static void process_mgmt_frame(int sub_index, char *frame) {
             if (last_sync_sent_time) last_sync_sent_time[sub_index] = now_ae;
         }
 
-        /* [MESH TOPOLOGY UPDATE] */
+        /* [MESH TOPOLOGY UPDATE]
+         * cluster_nodes and subscriber bindings are conn-lock domain. */
+        srv_enter();
         bool exists = false;
         /* Let's use smart search with merging */
         MeshNode *target = mesh_find_and_merge(sub->ip_address);
@@ -931,6 +951,7 @@ static void process_mgmt_frame(int sub_index, char *frame) {
             exists = true;
             if (reported_port > 0 && reported_port < 65535) {
                 target->port = reported_port;
+                srv_enter(); g_conn.subscribers[sub_index].port = reported_port; srv_leave();
                 sub->port = reported_port; 
             }
             target->last_seen = time(NULL);
@@ -969,6 +990,7 @@ static void process_mgmt_frame(int sub_index, char *frame) {
             mesh_discover_nodes(list_ptr, sub->ip_address);
         }
 
+        srv_leave();   /* end of mesh topology / dispatch region */
         free(plain_copy);
         free(plain);
     }
@@ -984,7 +1006,7 @@ cleanup_dec:
  * EVENT-SOURCING: Creates a new Tombstone Alert in the chain.
  */
 static void process_revoke(int i, char *buffer) {
-    Subscriber *sub = &g_conn.subscribers[i];
+    Subscriber *sub = sub_ctx(i);
     char *rest = strdup(buffer + 7);
     if (!rest) return;
     char *id_str     = strtok(rest, "|");
@@ -1069,7 +1091,7 @@ static void process_revoke(int i, char *buffer) {
  * - While in cooldown — uses dynamic threshold (5–30) to avoid storms.
  */
 static void process_sync_chain(int i, char *buffer) {
-    Subscriber *sub = &g_conn.subscribers[i];
+    Subscriber *sub = sub_ctx(i);
     char *rest = strdup(buffer + 11);
     if (!rest) return;
     char *hash_b64   = strtok(rest, "|");
@@ -1224,7 +1246,7 @@ static void process_sync_chain(int i, char *buffer) {
  * FIXED: Combined all conditions into a single if-else-if chain.
  */
 void handle_command(int sub_index, char *buffer) {
-    Subscriber *sub = &g_conn.subscribers[sub_index];
+    Subscriber *sub = sub_ctx(sub_index);
 
     /* 0. MGMT DISPATCHER (Layer 2 High Priority) */
     if (strncmp(buffer, "MGMT|", 5) == 0) {
@@ -1237,18 +1259,22 @@ void handle_command(int sub_index, char *buffer) {
         int peer_max = atoi(buffer + 13);
         if (peer_max != max_alerts) {
             log_event("ERROR", sub->sock, sub->ip_address, sub->port, "Cluster capacity mismatch!");
-            cleanup_subscriber(sub_index);
+            request_close(sub_index);
             return;
         }
         log_event("INFO", sub->sock, sub->ip_address, sub->port, "Remote peer confirmed auth");
+        srv_enter();
+        g_conn.subscribers[sub_index].auth_state = AUTH_OK;
         sub->auth_state = AUTH_OK;
         /* Let's use smart search with merging */
         MeshNode *best = mesh_find_and_merge(sub->ip_address);
         if (best) {
             best->status = PEER_STATUS_AUTHENTICATED;
             best->last_seen = time(NULL);
+            g_conn.subscribers[sub_index].node_ptr = best;
             sub->node_ptr = best;
         }
+        srv_leave();
         /* Запускаем chain sync только если сейчас никто не синкается.
            Первый пир из конфига всегда имеет приоритет (нет дополнительной задержки). */
         if (!chain_sync_in_progress) {
@@ -1262,7 +1288,7 @@ void handle_command(int sub_index, char *buffer) {
     
     if (strcmp(buffer, "AUTH_FAILED") == 0) {
         log_event("ERROR", sub->sock, sub->ip_address, sub->port, "Remote peer rejected PSK!");
-        cleanup_subscriber(sub_index);
+        request_close(sub_index);
         return;
     }
 

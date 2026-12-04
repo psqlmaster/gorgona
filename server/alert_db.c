@@ -44,7 +44,8 @@ static int safe_msync(void *addr, size_t len, int flags) {
 
 void alert_db_close_all() {
     if (verbose) fprintf(stderr, "Closing alert database and syncing mmap regions...\n");
-    for (int sh = 0; sh < g_num_shards; sh++)
+    for (int sh = 0; sh < g_num_shards; sh++) {
+    shard_lock(sh);
     for (int r = 0; r < g_shards[sh].storage.recipient_count; r++) {
         Recipient *rp = &g_shards[sh].storage.recipients[r];
         if (rp->mmap_ptr) {
@@ -57,6 +58,8 @@ void alert_db_close_all() {
             close(rp->fd);
             rp->fd = -1;
         }
+    }
+    shard_unlock(sh);
     }
 }
 
@@ -503,7 +506,8 @@ void alert_db_background_vacuum(void) {
               "[VACUUM] Background check started: recipients=%d, threshold=%d%%, now=%ld",
               storage_total_recipients(), vacuum_threshold, (long)logical_now);
 
-    for (int sh = 0; sh < g_num_shards; sh++)
+    for (int sh = 0; sh < g_num_shards; sh++) {
+    shard_lock(sh);
     for (int r = 0; r < g_shards[sh].storage.recipient_count; r++) {
         StorageCtx *st = &g_shards[sh].storage;
         Recipient *rec = &st->recipients[r];
@@ -634,6 +638,8 @@ void alert_db_background_vacuum(void) {
                           r, waste_percent_by_size, waste_percent_by_count, vacuum_threshold);
             }
         }
+    }
+    shard_unlock(sh);
     }
 
     log_event("DEBUG", -1, NULL, 0, "[VACUUM] Background check completed");
