@@ -35,6 +35,7 @@ SERVER_SRC  = ../../server/gorgonad.c \
               ../../server/commands.c \
               ../../server/metrics.c \
               ../../server/alert_chaining.c \
+              ../../server/events.c \
               $(COMMON_SRC)
 
 # Iterate through all discovered SDKs and run the build-one target
