@@ -29,17 +29,63 @@
 FILE *log_file = NULL;
 ShardCtx g_shards[MAX_SHARDS] = {{{0}}};
 int g_num_shards = 1;
+pthread_mutex_t g_shard_locks[MAX_SHARDS];
 
 void shards_init(int num_shards) {
     if (num_shards < 1) num_shards = 1;
     if (num_shards > MAX_SHARDS) num_shards = MAX_SHARDS;
     g_num_shards = num_shards;
+    for (int i = 0; i < MAX_SHARDS; i++) {
+        pthread_mutex_init(&g_shard_locks[i], NULL);
+    }
 }
 
 int shard_index_for_hash(const unsigned char *hash) {
     if (!hash) return 0;
     uint64_t h = XXH3_64bits(hash, PUBKEY_HASH_LEN);
     return (int)(h % (unsigned)g_num_shards);
+}
+
+/* Extract the recipient-hash field position for known frame prefixes. */
+static int frame_hash_field(const char *buf) {
+    if (!strncmp(buf, "SEND|", 5)) return 2;
+    if (!strncmp(buf, "SYNC_RANGE|", 11)) return 2;
+    if (!strncmp(buf, "SYNC_REC|", 9)) return 2;
+    if (!strncmp(buf, "SYNC_CHAIN|", 11)) return 2;
+    if (!strncmp(buf, "GET_CHAIN_SAMPLE|", 17)) return 2;
+    if (!strncmp(buf, "CHAIN_SAMPLE|", 13)) return 2;
+    if (!strncmp(buf, "REVOKE|", 7)) return 3;
+    if (!strncmp(buf, "REPL|", 5)) return 9;
+    return -1;   /* conn/mesh slow path */
+}
+
+int route_shard_for_frame(const char *buf, size_t len) {
+    (void)len;
+    int field = frame_hash_field(buf);
+    if (field < 0) return -1;
+    const char *p = buf;
+    int f = 1;
+    while (f < field && *p) {
+        if (*p == '|') f++;
+        p++;
+    }
+    /* p is one past the delimiter preceding field `field` */
+    const char *end = strchr(p, '|');
+    size_t flen = end ? (size_t)(end - p) : strlen(p);
+    if (flen == 0 || flen > 128) return 0;
+    char tmp[129];
+    memcpy(tmp, p, flen); tmp[flen] = '\0';
+    size_t hl = 0;
+    unsigned char *hash = base64_decode(tmp, &hl);
+    int s = hash ? shard_index_for_hash(hash) : 0;
+    free(hash);
+    return s;
+}
+
+static __thread Subscriber *t_shadow = NULL;
+void sub_set_shadow(Subscriber *s) { t_shadow = s; }
+Subscriber *sub_ctx(int i) {
+    return t_shadow ? t_shadow : &g_conn.subscribers[i];
 }
 
 int storage_total_recipients(void) {
@@ -654,7 +700,15 @@ int storage_add_alert(const unsigned char *pubkey_hash, time_t unlock_at, time_t
     return res;
 }
 
+static void notify_subscribers_locked(const unsigned char *pubkey_hash, Alert *new_alert);
+static void broadcast_replication_locked(const unsigned char *pubkey_hash, Alert *alert, int exclude_fd);
+
 void notify_subscribers(const unsigned char *pubkey_hash, Alert *new_alert) {
+    srv_enter();
+    notify_subscribers_locked(pubkey_hash, new_alert);
+    srv_leave();
+}
+static void notify_subscribers_locked(const unsigned char *pubkey_hash, Alert *new_alert) {
     if (!new_alert || !new_alert->active) return;
     /* --- не шлем tombstone клиентам как новое сообщение --- */
     if (new_alert->text && new_alert->text_len >= 10 && memcmp(new_alert->text, "TOMBSTONE|", 10) == 0) {
@@ -726,7 +780,8 @@ void notify_subscribers(const unsigned char *pubkey_hash, Alert *new_alert) {
  */
 void storage_snapshot_for_sub(int sub_index, int mode, const char *pubkey_hash_b64_filter, int count) {
     time_t now = time(NULL);
-    for (int sh = 0; sh < g_num_shards; sh++)
+    for (int sh = 0; sh < g_num_shards; sh++) {
+    shard_lock(sh);
     for (int r = 0; r < g_shards[sh].storage.recipient_count; ) {
         StorageCtx *st = &g_shards[sh].storage;
         Recipient *rec = &st->recipients[r];
@@ -803,6 +858,8 @@ void storage_snapshot_for_sub(int sub_index, int mode, const char *pubkey_hash_b
         free(pubkey_hash_b64); 
         r++;
     }
+    shard_unlock(sh);
+    }
     if (mode == MODE_LAST || mode == MODE_SINGLE) {
         g_conn.subscribers[sub_index].close_after_send = true;
     }
@@ -864,10 +921,12 @@ int alert_cmp_desc(const void *a, const void *b) {
  * Adds an entry for a new alert to the circular log. 
  */
 void add_to_repl_ring(uint64_t id, const unsigned char *hash) {
+    srv_enter();
     g_mesh.repl_ring[g_mesh.repl_ring_head].id = id;
     memcpy(g_mesh.repl_ring[g_mesh.repl_ring_head].pubkey_hash, hash, PUBKEY_HASH_LEN);
     
     g_mesh.repl_ring_head = (g_mesh.repl_ring_head + 1) % REPL_RING_SIZE;
+    srv_leave();
 }
 
 /**
@@ -875,6 +934,11 @@ void add_to_repl_ring(uint64_t id, const unsigned char *hash) {
  * Now includes the 'active' status to propagate revocations (tombstones).
  */
 void broadcast_replication(const unsigned char *pubkey_hash, Alert *alert, int exclude_fd) {
+    srv_enter();
+    broadcast_replication_locked(pubkey_hash, alert, exclude_fd);
+    srv_leave();
+}
+static void broadcast_replication_locked(const unsigned char *pubkey_hash, Alert *alert, int exclude_fd) {
     char *ph_b64 = base64_encode(pubkey_hash, PUBKEY_HASH_LEN);
     char *bt     = base64_encode(alert->text, alert->text_len);
     char *bk     = base64_encode(alert->encrypted_key, alert->encrypted_key_len);
@@ -994,7 +1058,8 @@ void run_global_maintenance(void) {
     time_t cluster_now = (max_id > 0) ? snowflake_to_timestamp(max_id) : now;
     
     /* --- LAYER 1: Storage & Memory Cleanup --- */
-    for (int sh = 0; sh < g_num_shards; sh++)
+    for (int sh = 0; sh < g_num_shards; sh++) {
+    shard_lock(sh);
     for (int i = 0; i < g_shards[sh].storage.recipient_count; ) {
         StorageCtx *st = &g_shards[sh].storage;
         Recipient *rec = &st->recipients[i];
@@ -1029,6 +1094,8 @@ void run_global_maintenance(void) {
         }
         i++;
     }
+    shard_unlock(sh);
+    }
 
     /* --- LAYER 2: Administrative Mesh Maintenance --- */
     static time_t last_mesh_task = 0;
@@ -1047,6 +1114,7 @@ void run_global_maintenance(void) {
         int p_len = snprintf(pex_payload, sizeof(pex_payload), "PEX_LIST|%d|", port);
         
         int neighbors_count = 0;
+        srv_enter();   /* mesh tables + subscriber scan below are conn-lock domain */
         for (int n = 0; n < cluster_node_count; n++) {
             /* Проверка таймаута ноды по системному времени */
             if (cluster_nodes[n].status == PEER_STATUS_AUTHENTICATED && cluster_nodes[n].last_seen > (now - 300)) {
@@ -1099,6 +1167,7 @@ void run_global_maintenance(void) {
                       "L2 Mesh: Sync cycle complete (Interval: %ds, Neighbors: %d, MaxID: %" PRIu64 ")", 
                       sync_interval, neighbors_count, my_max_id);
         }
+        srv_leave();
     }
     static time_t last_cache_dump = 0;
     /* We save the best peers to peers.cache every 60 minutes */
@@ -1111,16 +1180,19 @@ void run_global_maintenance(void) {
     if (now - last_periodic_chain_sync >= 60) {
         last_periodic_chain_sync = now;
         for (int i = 0; i < max_clients; i++) {
-            if (g_conn.client_sockets[i] > 0 && 
-                g_conn.subscribers[i].type == SUB_TYPE_PEER && 
-                g_conn.subscribers[i].auth_state == AUTH_OK) {
-                mesh_request_chain_sync(i);
-            }
+            srv_enter();
+            bool want = g_conn.client_sockets[i] > 0 &&
+                g_conn.subscribers[i].type == SUB_TYPE_PEER &&
+                g_conn.subscribers[i].auth_state == AUTH_OK;
+            srv_leave();
+            if (want) mesh_request_chain_sync(i);   /* self-locking */
         }
     }
+    srv_enter();
     if (chain_sync_in_progress && (time(NULL) - chain_sync_started_at > 120)) {
         chain_sync_in_progress = false;
         chain_sync_owner_fd = -1;
         if (verbose) log_event("DEBUG", -1, NULL, 0, "Chain sync flag reset by timeout");
     }
+    srv_leave();
 }
