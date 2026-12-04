@@ -712,7 +712,7 @@ static void handle_text_line(int i, Subscriber *sub, int sd) {
                                                 "  - Database Size: %.2f MB\n"
                                                 "  - Disk Waste (Awaiting Vacuum): %d\n"
                                                 "  - Vacuum Threshold: %d%%\n"
-                                                "  - Vacuum CHeck Interval: %d sec\n"
+                                                "  - Vacuum Check Interval: %d sec\n"
                                                 "  - History Starts From:  [%s UTC]\n"
                                                 "  - Last Data Ingest:     [%s UTC]\n"
                                                 "Operational Configuration:\n"
