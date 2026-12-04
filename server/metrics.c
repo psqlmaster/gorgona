@@ -10,6 +10,7 @@
 #include "alert_chaining.h"
 #include "snowflake.h"
 #include "metrics.h"
+#include "events.h"
 #include <openssl/ssl.h>
 #include <openssl/err.h>
 #include <stdio.h>
@@ -186,14 +187,15 @@ static int build_prometheus_payload(char *buf, size_t max_len) {
         "gorgona_alerts_duplicate_total %" PRIu64 "\n"
         "gorgona_alerts_rejected_total %" PRIu64 "\n"
         "gorgona_out_queue_messages %" PRIu64 "\n"
-        "gorgona_out_queue_bytes %" PRIu64 "\n",
+        "gorgona_out_queue_bytes %" PRIu64 "\n"
+        "gorgona_event_queue_depth %zu \n",
         m_cmd_count, m_cmd_us_total, m_cmd_us_max,
         m_add_alert_count, m_add_alert_us_total, m_add_alert_us_max,
         m_maint_us_total, m_maint_us_max,
         m_vacuum_us_total, m_vacuum_us_max,
         m_connect_peers_us_total, m_connect_peers_us_max,
         m_alerts_ingested, m_alerts_duplicate, m_alerts_rejected,
-        oq_msgs, oq_bytes);
+        oq_msgs, oq_bytes, evq_depth());
     return pos;
 }
 

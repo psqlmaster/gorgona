@@ -5,6 +5,7 @@
 */
 
 #include "commands.h"
+#include "events.h"
 #include "gorgona_utils.h"
 #include "alert_chaining.h"
 #include "admin_mesh.h" 
@@ -1237,12 +1238,16 @@ void run_server(int server_fd) {
                         sub->in_pos += valread;
                         if (sub->in_pos == sub->expected_msg_len) {
                             sub->in_buffer[sub->expected_msg_len] = '\0';
-                            uint64_t t_cmd = metrics_now_us();
-                            handle_command(i, sub->in_buffer);
-                            metrics_record(&m_cmd_count, &m_cmd_us_total, &m_cmd_us_max, metrics_now_us() - t_cmd);
-                            
-                            /* Cleanup and return to length-waiting state */
-                            free(sub->in_buffer);
+                            /* Hand the frame to the core through the event queue;
+                             * on success the queue owns the buffer. */
+                            if (evq_push(EV_BINARY_FRAME, i, sd,
+                                         (unsigned char *)sub->in_buffer,
+                                         sub->expected_msg_len) != 0) {
+                                log_event("WARN", sd, sub->ip_address, sub->port,
+                                          "Event queue full, dropping frame (%u bytes)",
+                                          sub->expected_msg_len);
+                                free(sub->in_buffer);
+                            }
                             sub->in_buffer = NULL;
                             sub->read_state = READ_LEN;
                             sub->in_pos = 0;
@@ -1262,5 +1267,8 @@ void run_server(int server_fd) {
                 }
             }
         }
+
+        /* Framing done for this iteration: run the core over collected events. */
+        evq_run_all();
     }
 }
