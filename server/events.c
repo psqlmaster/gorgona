@@ -4,6 +4,7 @@
 * All rights reserved. 
 */
 #include <stdlib.h>
+#include <pthread.h>
 #include "events.h"
 #include "commands.h"
 #include "metrics.h"
@@ -22,9 +23,20 @@ typedef struct {
 static Ev evq[EVQ_CAP];
 static int evq_head = 0;
 static int evq_count = 0;
+static bool core_stop = false;
+
+/* Producer (conn thread) pushes, consumer (core thread) pops.
+ * The lock is only held for queue bookkeeping: dispatch runs unlocked so a
+ * full queue never waits on the core while the conn thread holds srv locks. */
+static pthread_mutex_t evq_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t evq_not_empty = PTHREAD_COND_INITIALIZER;
 
 int evq_push(EvKind kind, int slot, int fd, unsigned char *data, size_t len) {
-    if (evq_count >= EVQ_CAP) return -1;
+    pthread_mutex_lock(&evq_lock);
+    if (evq_count >= EVQ_CAP || core_stop) {
+        pthread_mutex_unlock(&evq_lock);
+        return -1;
+    }
     Ev *e = &evq[(evq_head + evq_count) % EVQ_CAP];
     e->kind = kind;
     e->slot = slot;
@@ -32,36 +44,89 @@ int evq_push(EvKind kind, int slot, int fd, unsigned char *data, size_t len) {
     e->data = data;
     e->len = len;
     evq_count++;
+    pthread_cond_signal(&evq_not_empty);
+    pthread_mutex_unlock(&evq_lock);
     return 0;
 }
 
 size_t evq_depth(void) {
-    return (size_t)evq_count;
+    pthread_mutex_lock(&evq_lock);
+    size_t d = (size_t)evq_count;
+    pthread_mutex_unlock(&evq_lock);
+    return d;
+}
+
+bool evq_full(void) {
+    pthread_mutex_lock(&evq_lock);
+    bool f = (evq_count >= EVQ_CAP);
+    pthread_mutex_unlock(&evq_lock);
+    return f;
+}
+
+/* Pop one event; returns false when the queue is empty and wait is false,
+ * or when shutdown was requested. Ownership of data transfers to caller. */
+static bool evq_pop(Ev *out, bool wait) {
+    pthread_mutex_lock(&evq_lock);
+    while (evq_count == 0 && !core_stop) {
+        if (!wait) {
+            pthread_mutex_unlock(&evq_lock);
+            return false;
+        }
+        pthread_cond_wait(&evq_not_empty, &evq_lock);
+    }
+    if (core_stop || evq_count == 0) {
+        pthread_mutex_unlock(&evq_lock);
+        return false;
+    }
+    *out = evq[evq_head];
+    evq_head = (evq_head + 1) % EVQ_CAP;
+    evq_count--;
+    pthread_mutex_unlock(&evq_lock);
+    return true;
+}
+
+/* Drain and free every queued event without dispatching (shutdown path). */
+void evq_discard(void) {
+    Ev e;
+    while (evq_pop(&e, false)) {
+        free(e.data);
+    }
 }
 
 void evq_run_all(void) {
-    while (evq_count > 0) {
-        Ev *e = &evq[evq_head];
-        EvKind kind = e->kind;
-        int slot = e->slot;
-        int fd = e->fd;
-        unsigned char *data = e->data;
-
-        evq_head = (evq_head + 1) % EVQ_CAP;
-        evq_count--;
-
-        /* The connection may have been closed between framing and drain. */
-        if (kind == EV_BINARY_FRAME) {
-            if (g_conn.client_sockets[slot] == fd) {
-                uint64_t t_cmd = metrics_now_us();
-                handle_command(slot, (char *)data);
-                metrics_record(&m_cmd_count, &m_cmd_us_total, &m_cmd_us_max,
-                               metrics_now_us() - t_cmd);
-            } else {
-                log_event("DEBUG", fd, NULL, 0,
-                          "Dropped event for closed slot %d", slot);
-            }
+    Ev e;
+    while (evq_pop(&e, false)) {
+        if (e.kind == EV_BINARY_FRAME) {
+            handle_command(e.slot, (char *)e.data);
         }
-        free(data);
+        free(e.data);
+    }
+}
+
+/* Core worker: blocks on the queue, dispatches events one by one.
+ * The caller-provided hook wraps dispatch in the server state lock. */
+static core_dispatch_fn core_dispatch = NULL;
+
+void evq_set_dispatcher(core_dispatch_fn fn) {
+    core_dispatch = fn;
+}
+
+void evq_request_stop(void) {
+    pthread_mutex_lock(&evq_lock);
+    core_stop = true;
+    pthread_cond_broadcast(&evq_not_empty);
+    pthread_mutex_unlock(&evq_lock);
+}
+
+void *core_worker(void *arg) {
+    (void)arg;
+    for (;;) {
+        Ev e;
+        if (!evq_pop(&e, true)) return NULL;   /* stopped */
+        if (e.kind == EV_BINARY_FRAME) {
+            if (core_dispatch) core_dispatch(e.slot, (char *)e.data);
+            else handle_command(e.slot, (char *)e.data);
+        }
+        free(e.data);
     }
 }

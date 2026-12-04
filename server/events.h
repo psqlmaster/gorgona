@@ -7,6 +7,7 @@
 #define EVENTS_H
 
 #include <stddef.h>
+#include <stdbool.h>
 
 /* Typed events between the framing (connection) layer and storage handlers.
  * The conn layer parses a frame, transfers payload ownership to the queue;
@@ -20,9 +21,23 @@ typedef enum {
  * fd is recorded so the drain can drop events whose connection died. */
 int evq_push(EvKind kind, int slot, int fd, unsigned char *data, size_t len);
 
-/* Dispatch and free every queued event (FIFO). */
+/* Drain and dispatch every queued event on the calling thread (FIFO).
+ * Used by tests and the single-threaded fallback. */
 void evq_run_all(void);
 
+/* True when a push would fail (backpressure signal for the conn layer). */
+bool evq_full(void);
+
+/* Free all queued payloads without dispatching (shutdown path). */
+void evq_discard(void);
+
 size_t evq_depth(void);
+
+/* Core worker thread entry: waits on the queue and dispatches through the
+ * registered hook so the caller can wrap it in the server state lock. */
+typedef void (*core_dispatch_fn)(int slot, char *data);
+void evq_set_dispatcher(core_dispatch_fn fn);
+void *core_worker(void *arg);
+void evq_request_stop(void);
 
 #endif /* EVENTS_H */

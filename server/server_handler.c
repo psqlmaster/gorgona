@@ -7,6 +7,8 @@
 #include "commands.h"
 #include "events.h"
 #include "gorgona_utils.h"
+#include <pthread.h>
+#include <sys/eventfd.h>
 #include "alert_chaining.h"
 #include "admin_mesh.h" 
 #include "snowflake.h"
@@ -71,7 +73,41 @@ static void set_tcp_keepalive(int fd) {
 /*
  * Completely clear the client/peer state upon disconnection. 
  */
+/* Server state lock: guards g_conn, g_mesh and storage access shared by the
+ * conn (select/framing) thread and the core (event dispatch) thread.
+ * Recursive: dispatch holds it while enqueue/cleanup run inside. */
+static pthread_mutex_t g_srv_lock;
+static int g_wake_fd = -1;              /* eventfd: core wakes conn to flush output */
+static pthread_t core_tid;
+static pthread_t conn_tid;
+
+#define SRV_LOCK()   pthread_mutex_lock(&g_srv_lock)
+#define SRV_UNLOCK() pthread_mutex_unlock(&g_srv_lock)
+
+static void srv_lock_init(void) {
+    pthread_mutexattr_t a;
+    pthread_mutexattr_init(&a);
+    pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&g_srv_lock, &a);
+    pthread_mutexattr_destroy(&a);
+}
+
+static void core_wake_conn_if_needed(void) {
+    if (g_wake_fd >= 0 && !pthread_equal(pthread_self(), conn_tid)) {
+        uint64_t one = 1;
+        ssize_t w = write(g_wake_fd, &one, sizeof(one));
+        (void)w; /* EAGAIN is fine: a pending wake already arms select */
+    }
+}
+
+static void core_dispatch_locked(int slot, char *data) {
+    SRV_LOCK();
+    handle_command(slot, data);
+    SRV_UNLOCK();
+}
+
 void cleanup_subscriber(int index) {
+    SRV_LOCK();
     int sd = g_conn.client_sockets[index];
     if (sd <= 0) return;
     log_event("DEBUG", sd, g_conn.subscribers[index].ip_address, g_conn.subscribers[index].port,
@@ -137,6 +173,7 @@ void cleanup_subscriber(int index) {
     free(g_conn.subscribers[index].rb);
     g_conn.subscribers[index].rb = NULL;
     g_conn.subscribers[index].rb_len = g_conn.subscribers[index].rb_pos = 0;
+    SRV_UNLOCK();
 }
 
 /**
@@ -148,6 +185,7 @@ void enqueue_message(int sub_index, const char *msg, size_t msg_len) {
     /* Never queue for a dead slot: the index may be reused by a new
      * connection and the stale payload would be flushed to it. */
     if (sub_index < 0 || sub_index >= max_clients || g_conn.client_sockets[sub_index] <= 0) return;
+    SRV_LOCK();
     /* Performance Logging */
     if (verbose || log_level[0] == 'd' || log_level[0] == 'D') {
         char cmd_hint[32] = {0};
@@ -194,6 +232,8 @@ void enqueue_message(int sub_index, const char *msg, size_t msg_len) {
     } else {
         g_conn.subscribers[sub_index].out_head = g_conn.subscribers[sub_index].out_tail = new_buf;
     }
+    core_wake_conn_if_needed();
+    SRV_UNLOCK();
 }
 
 /**
@@ -201,6 +241,7 @@ void enqueue_message(int sub_index, const char *msg, size_t msg_len) {
  */
 void enqueue_text_only(int sub_index, const char *msg, size_t msg_len) {
     if (sub_index < 0 || sub_index >= max_clients || g_conn.client_sockets[sub_index] <= 0) return;
+    SRV_LOCK();
     OutBuffer *new_buf = malloc(sizeof(OutBuffer));
     if (!new_buf) return;
     new_buf->data = malloc(msg_len);
@@ -215,6 +256,8 @@ void enqueue_text_only(int sub_index, const char *msg, size_t msg_len) {
     } else {
         g_conn.subscribers[sub_index].out_head = g_conn.subscribers[sub_index].out_tail = new_buf;
     }
+    core_wake_conn_if_needed();
+    SRV_UNLOCK();
 }
 
 /**
@@ -838,6 +881,17 @@ static int readlen_byte(int i, Subscriber *sub, int sd, char byte) {
 static void process_client_input(int i, int sd, int server_fd) {
     Subscriber *sub = &g_conn.subscribers[i];
 
+    /* Backpressure retry: a previously assembled frame waits for queue space. */
+    if (sub->frame_pending) {
+        if (evq_push(EV_BINARY_FRAME, i, sd,
+                     (unsigned char *)sub->in_buffer, sub->expected_msg_len) != 0)
+            return;
+        sub->in_buffer = NULL;
+        sub->frame_pending = false;
+        sub->read_state = READ_LEN;
+        sub->in_pos = 0;
+    }
+
     /* One pass consumes buffered bytes; the socket is read at most once
      * per refill. Multiple frames from one batch parse back-to-back
      * without extra select() iterations. */
@@ -1029,10 +1083,10 @@ static void process_client_input(int i, int sd, int server_fd) {
                 if (evq_push(EV_BINARY_FRAME, i, sd,
                              (unsigned char *)sub->in_buffer,
                              sub->expected_msg_len) != 0) {
-                    log_event("WARN", sd, sub->ip_address, sub->port,
-                              "Event queue full, dropping frame (%u bytes)",
-                              sub->expected_msg_len);
-                    free(sub->in_buffer);
+                    /* Queue full: keep the frame, stop reading this socket,
+                     * retry on the next pass. Data is never dropped. */
+                    sub->frame_pending = true;
+                    return;
                 }
                 sub->in_buffer = NULL;
                 sub->read_state = READ_LEN;
@@ -1054,6 +1108,16 @@ void run_server(int server_fd) {
 
     snowflake_init();
 
+    /* Core worker: consumes the typed event queue; conn thread keeps
+     * select/framing/socket lifecycle. Shared state under g_srv_lock. */
+    srv_lock_init();
+    g_wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    conn_tid = pthread_self();
+    evq_set_dispatcher(core_dispatch_locked);
+    if (pthread_create(&core_tid, NULL, core_worker, NULL) != 0) {
+        log_event("ERROR", -1, NULL, 0, "CRITICAL: cannot start core thread");
+    }
+
     if (server_start_time == 0) {
         server_start_time = time(NULL);
     }
@@ -1062,10 +1126,14 @@ void run_server(int server_fd) {
         /* Graceful exit requested by SIGINT/SIGTERM, do the work here
          * instead of the signal handler context */
         if (shutdown_requested) {
+            evq_request_stop();
+            pthread_join(core_tid, NULL);
+            evq_discard();
             perform_graceful_shutdown();
         }
         /* RELOAD] */
         if (reload_cfg_requested) {
+            SRV_LOCK();
             reload_cfg_requested = 0;
             log_event("INFO", -1, NULL, 0, "SIGHUP received, reloading configuration...");
 
@@ -1185,13 +1253,18 @@ void run_server(int server_fd) {
                     }
                 }
             }
-
+            SRV_UNLOCK();
         }
 
+        SRV_LOCK();
         FD_ZERO(&readfds);
         FD_ZERO(&writefds);
         FD_SET(server_fd, &readfds);
         max_sd = server_fd;
+        if (g_wake_fd >= 0) {
+            FD_SET(g_wake_fd, &readfds);
+            if (g_wake_fd > max_sd) max_sd = g_wake_fd;
+        }
         for (int i = 0; i < max_clients; i++) {
             sd = g_conn.client_sockets[i];
             if (sd > 0) {
@@ -1223,16 +1296,34 @@ void run_server(int server_fd) {
         uint64_t t_peers = metrics_now_us();
         try_connect_peers();
         metrics_record(NULL, &m_connect_peers_us_total, &m_connect_peers_us_max, metrics_now_us() - t_peers);
+
+        /* Paused frames (queue backpressure) need a quick retry tick. */
+        for (int i = 0; i < max_clients; i++) {
+            if (g_conn.subscribers[i].frame_pending) {
+                timeout.tv_sec = 0;
+                timeout.tv_usec = 10000;
+                break;
+            }
+        }
+        SRV_UNLOCK();
         /* Waiting for activity on the sockets or for a timeout */
         activity = select(max_sd + 1, &readfds, &writefds, NULL, &timeout);  
+        SRV_LOCK();
         if (activity < 0) {
-            if (errno == EINTR) {
+            SRV_UNLOCK();
+            if (errno == EINTR || errno == EBADF) {
                 /* A signal to reload the configuration has been received; we're going back to the beginning of the `while(1)` loop, where the `reload` block will execute. */
                 continue; 
             }
             /* If this is a real socket error, log it */
             log_event("ERROR", -1, NULL, 0, "Select error: %s", strerror(errno));
             continue;
+        }
+
+        /* Drain the core->conn wake pipe (queued replies to flush). */
+        if (g_wake_fd >= 0 && FD_ISSET(g_wake_fd, &readfds)) {
+            uint64_t drains;
+            while (read(g_wake_fd, &drains, sizeof(drains)) == sizeof(drains)) {}
         }
 
         /* Checking the timeout and service */
@@ -1258,6 +1349,7 @@ void run_server(int server_fd) {
         }
 
         if (activity == 0) {
+            SRV_UNLOCK();
             continue;   // idle timeout — нечего обрабатывать
         }
         /* иначе activity > 0 — идём обрабатывать readfds/writefds */
@@ -1266,6 +1358,7 @@ void run_server(int server_fd) {
         if (FD_ISSET(server_fd, &readfds)) {
             if ((new_socket = accept(server_fd, (struct sockaddr *)&address, (socklen_t*)&addrlen)) < 0) {
                 log_event("ERROR", -1, NULL, 0, "Accept failed: %s", strerror(errno));
+                SRV_UNLOCK();
                 continue;
             }
 
@@ -1273,6 +1366,7 @@ void run_server(int server_fd) {
             if (flags == -1 || fcntl(new_socket, F_SETFL, flags | O_NONBLOCK) == -1) {
                 log_event("ERROR", new_socket, inet_ntoa(address.sin_addr), ntohs(address.sin_port), "fcntl O_NONBLOCK failed");
                 close(new_socket);
+                SRV_UNLOCK();
                 continue;
             }
 
@@ -1323,6 +1417,7 @@ void run_server(int server_fd) {
                 send(new_socket, error_msg, strlen(error_msg), 0);
                 log_event("WARN", new_socket, inet_ntoa(address.sin_addr), ntohs(address.sin_port), "Connection refused: MAX_CLIENTS reached");
                 close(new_socket);
+                SRV_UNLOCK();
                 continue;
             }
         }
@@ -1345,7 +1440,6 @@ void run_server(int server_fd) {
             }
         }
 
-        /* Framing done for this iteration: run the core over collected events. */
-        evq_run_all();
+        SRV_UNLOCK();
     }
 }
