@@ -375,6 +375,13 @@ int main(int argc, char *argv[]) {
     }
     int slot_capacity = (hard_cap > max_clients_config) ? hard_cap : max_clients_config;
     max_clients = (max_clients_config > hard_cap) ? hard_cap : max_clients_config;
+    /* Shard count: 1 by default; GORGONA_SHARDS is a test knob until the
+     * config option lands with lock narrowing (Phase 6b). */
+    int num_shards = 1;
+    const char *env_sh = getenv("GORGONA_SHARDS");
+    if (env_sh && atoi(env_sh) > 0) num_shards = atoi(env_sh);
+    shards_init(num_shards);
+
     conn_ctx_init(slot_capacity);
     log_event("INFO", -1, NULL, 0, "Slot pool: capacity=%d max_clients=%d (config %d, rlimit-cur %ld)",
               slot_capacity, max_clients, max_clients_config,

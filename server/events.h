@@ -27,6 +27,14 @@ void evq_run_all(void);
 
 /* True when a push would fail (backpressure signal for the conn layer). */
 bool evq_full(void);
+bool evq_full_at(int qidx);
+
+/* Shard-aware queue API: configure before any push, then route pushes to a
+ * queue index (home slot % shards until hash routing lands in 6b). */
+int  evq_set_shards(int n);          /* returns effective shard count */
+int  evq_shard_count(void);
+int  evq_push_at(int qidx, EvKind kind, int slot, int fd,
+                 unsigned char *data, size_t len);
 
 /* Free all queued payloads without dispatching (shutdown path). */
 void evq_discard(void);
