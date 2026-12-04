@@ -13,6 +13,8 @@ services:
       dockerfile: test/docker/Dockerfile
       args: { SERVER_VER: "${SERVER_VER:-0.0.0}" }
     hostname: node-a
+    environment:
+      GORGONA_SHARDS: "${SHARDS:-1}"
     command: ["gorgonad", "-v"]
     volumes:
       - ./node-a.conf:/etc/gorgona/gorgonad.conf:ro
@@ -29,6 +31,8 @@ services:
       dockerfile: test/docker/Dockerfile
       args: { SERVER_VER: "${SERVER_VER:-0.0.0}" }
     hostname: node-b
+    environment:
+      GORGONA_SHARDS: "${SHARDS:-1}"
     command: ["gorgonad", "-v"]
     volumes:
       - ./node-b.conf:/etc/gorgona/gorgonad.conf:ro
@@ -45,6 +49,8 @@ services:
       dockerfile: test/docker/Dockerfile
       args: { SERVER_VER: "${SERVER_VER:-0.0.0}" }
     hostname: node-c
+    environment:
+      GORGONA_SHARDS: "${SHARDS:-1}"
     command: ["gorgonad", "-v"]
     volumes:
       - ./node-c.conf:/etc/gorgona/gorgonad.conf:ro
@@ -61,6 +67,8 @@ services:
       dockerfile: test/docker/Dockerfile
       args: { SERVER_VER: "${SERVER_VER:-0.0.0}" }
     hostname: node-d
+    environment:
+      GORGONA_SHARDS: "${SHARDS:-1}"
     command: ["gorgonad", "-v"]
     volumes:
       - ./node-d.conf:/etc/gorgona/gorgonad.conf:ro
@@ -77,6 +85,8 @@ services:
       dockerfile: test/docker/Dockerfile
       args: { SERVER_VER: "${SERVER_VER:-0.0.0}" }
     hostname: node-e
+    environment:
+      GORGONA_SHARDS: "${SHARDS:-1}"
     command: ["gorgonad", "-v"]
     volumes:
       - ./node-e.conf:/etc/gorgona/gorgonad.conf:ro

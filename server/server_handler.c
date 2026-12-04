@@ -79,7 +79,8 @@ static void set_tcp_keepalive(int fd) {
  * Recursive: dispatch holds it while enqueue/cleanup run inside. */
 static pthread_mutex_t g_srv_lock;
 static int g_wake_fd = -1;              /* eventfd: core wakes conn to flush output */
-static pthread_t core_tid;
+static pthread_t core_tid[MAX_SHARDS];
+static int core_n = 1;
 static pthread_t conn_tid;
 
 #define SRV_LOCK()   pthread_mutex_lock(&g_srv_lock)
@@ -893,8 +894,8 @@ static void process_client_input(int i, int sd, int server_fd) {
 
     /* Backpressure retry: a previously assembled frame waits for queue space. */
     if (sub->frame_pending) {
-        if (evq_push(EV_BINARY_FRAME, i, sd,
-                     (unsigned char *)sub->in_buffer, sub->expected_msg_len) != 0)
+        if (evq_push_at(i % core_n, EV_BINARY_FRAME, i, sd,
+                        (unsigned char *)sub->in_buffer, sub->expected_msg_len) != 0)
             return;
         sub->in_buffer = NULL;
         sub->frame_pending = false;
@@ -1092,9 +1093,9 @@ static void process_client_input(int i, int sd, int server_fd) {
             }
             if (sub->in_pos >= (size_t)sub->expected_msg_len) {
                 sub->in_buffer[sub->expected_msg_len] = '\0';
-                if (evq_push(EV_BINARY_FRAME, i, sd,
-                             (unsigned char *)sub->in_buffer,
-                             sub->expected_msg_len) != 0) {
+                if (evq_push_at(i % core_n, EV_BINARY_FRAME, i, sd,
+                                (unsigned char *)sub->in_buffer,
+                                sub->expected_msg_len) != 0) {
                     /* Queue full: keep the frame, stop reading this socket,
                      * retry on the next pass. Data is never dropped. */
                     sub->frame_pending = true;
@@ -1128,9 +1129,15 @@ void run_server(int server_fd) {
     g_wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     conn_tid = pthread_self();
     evq_set_dispatcher(core_dispatch_locked);
-    if (pthread_create(&core_tid, NULL, core_worker, NULL) != 0) {
-        log_event("ERROR", -1, NULL, 0, "CRITICAL: cannot start core thread");
+    core_n = evq_set_shards(g_num_shards);
+    for (int c = 0; c < core_n; c++) {
+        if (pthread_create(&core_tid[c], NULL, core_worker, (void *)(intptr_t)c) != 0) {
+            log_event("ERROR", -1, NULL, 0, "CRITICAL: cannot start core thread %d", c);
+            core_n = c;
+            break;
+        }
     }
+    log_event("INFO", -1, NULL, 0, "Core workers: %d (shards=%d)", core_n, g_num_shards);
 
     if (server_start_time == 0) {
         server_start_time = time(NULL);
@@ -1157,7 +1164,7 @@ void run_server(int server_fd) {
          * instead of the signal handler context */
         if (shutdown_requested) {
             evq_request_stop();
-            pthread_join(core_tid, NULL);
+            for (int c = 0; c < core_n; c++) pthread_join(core_tid[c], NULL);
             evq_discard();
             perform_graceful_shutdown();
         }
