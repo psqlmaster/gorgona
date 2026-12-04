@@ -108,14 +108,14 @@ static int build_prometheus_payload(char *buf, size_t max_len) {
     size_t db_bytes = 0;
     time_t oldest_ts = 0;
 
-    for (int r = 0; r < recipient_count; r++) {
-        db_bytes += recipients[r].used_size;
-        total_waste += recipients[r].waste_count;
-        for (int a = 0; a < recipients[r].count; a++) {
-            if (recipients[r].alerts[a].active) {
+    for (int r = 0; r < g_storage.recipient_count; r++) {
+        db_bytes += g_storage.recipients[r].used_size;
+        total_waste += g_storage.recipients[r].waste_count;
+        for (int a = 0; a < g_storage.recipients[r].count; a++) {
+            if (g_storage.recipients[r].alerts[a].active) {
                 active_alerts++;
-                if (oldest_ts == 0 || recipients[r].alerts[a].create_at < oldest_ts)
-                    oldest_ts = recipients[r].alerts[a].create_at;
+                if (oldest_ts == 0 || g_storage.recipients[r].alerts[a].create_at < oldest_ts)
+                    oldest_ts = g_storage.recipients[r].alerts[a].create_at;
             }
         }
     }
@@ -127,7 +127,7 @@ static int build_prometheus_payload(char *buf, size_t max_len) {
         "gorgona_db_size_bytes %zu\n"
         "gorgona_db_waste_records %d\n"
         "gorgona_vacuum_threshold_percent %d\n",
-        use_disk_db, recipient_count, active_alerts, db_bytes, total_waste, vacuum_threshold);
+        use_disk_db, g_storage.recipient_count, active_alerts, db_bytes, total_waste, vacuum_threshold);
 
     /* 4. CLUSTER PULSE (Timestamps as Unix Epoch) */
     time_t last_ingest_ts = snowflake_to_timestamp(my_max_id);

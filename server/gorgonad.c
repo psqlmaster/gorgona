@@ -47,11 +47,11 @@ void perform_graceful_shutdown(void) {
     /* Layer 2: Save discovered peers to cache */
     mesh_save_peers_cache();
     /* Layer 1: ПРИНУДИТЕЛЬНО сохраняем актуальное состояние всех баз из RAM на диск */
-    if (use_disk_db && recipients && recipient_count > 0) {
-        log_event("INFO", -1, NULL, 0, "Flushing %d recipient databases to disk...", recipient_count);
-        for (int r = 0; r < recipient_count; r++) {
-            if (recipients[r].count > 0) {
-                alert_db_sync(&recipients[r]);
+    if (use_disk_db && g_storage.recipients && g_storage.recipient_count > 0) {
+        log_event("INFO", -1, NULL, 0, "Flushing %d recipient databases to disk...", g_storage.recipient_count);
+        for (int r = 0; r < g_storage.recipient_count; r++) {
+            if (g_storage.recipients[r].count > 0) {
+                alert_db_sync(&g_storage.recipients[r]);
             }
         }
     }
@@ -401,9 +401,9 @@ int main(int argc, char *argv[]) {
     log_event("INFO", -1, NULL, 0, "Gorgona Server %s is starting...", VERSION);
 
     /* Initialize internal data structures */
-    recipients = NULL;
-    recipient_count = 0;
-    recipient_capacity = 0;
+    g_storage.recipients = NULL;
+    g_storage.recipient_count = 0;
+    g_storage.recipient_capacity = 0;
 
     for (int i = 0; i < MAX_CLIENTS; i++) {
         client_sockets[i] = 0;
