@@ -277,17 +277,23 @@ int send_alert(int argc, char *argv[], int verbose_flag) {
     if (!aborted) {
         struct timeval tv_to = {10, 0};
         setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv_to, sizeof(tv_to));
-        uint32_t resp_len_net;
-        if (read_n_bytes(sock, &resp_len_net, 4) == 4) {
+        /* The server may push unsolicited L2 gossip (MGMT/PEX) to any
+         * PSK-authenticated client at any moment; such a frame can land
+         * between our SEND and its ACK. Skip gossip, keep waiting for the
+         * real response until the receive timeout expires. */
+        for (;;) {
+            uint32_t resp_len_net;
+            if (read_n_bytes(sock, &resp_len_net, 4) != 4) break;
             size_t resp_len = ntohl(resp_len_net);
-            if (resp_len > 0 && resp_len < 2048) {
-                char *resp_buf = malloc(resp_len + 1);
-                if (read(sock, resp_buf, resp_len) == (ssize_t)resp_len) {
-                    resp_buf[resp_len] = '\0';
-                    printf("Server Result: %s\n", resp_buf);
-                }
-                free(resp_buf);
-            }
+            if (resp_len == 0 || resp_len >= 2048) break;
+            char *resp_buf = malloc(resp_len + 1);
+            if (!resp_buf) break;
+            if (read(sock, resp_buf, resp_len) != (ssize_t)resp_len) { free(resp_buf); break; }
+            resp_buf[resp_len] = '\0';
+            int is_gossip = strncmp(resp_buf, "MGMT|", 5) == 0;
+            if (!is_gossip) printf("Server Result: %s\n", resp_buf);
+            free(resp_buf);
+            if (!is_gossip) break;
         }
     } else {
         peer_manager_mark_bad(current_ip);
