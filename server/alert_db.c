@@ -44,16 +44,18 @@ static int safe_msync(void *addr, size_t len, int flags) {
 
 void alert_db_close_all() {
     if (verbose) fprintf(stderr, "Closing alert database and syncing mmap regions...\n");
-    for (int r = 0; r < g_storage.recipient_count; r++) {
-        if (g_storage.recipients[r].mmap_ptr) {
-            safe_msync(g_storage.recipients[r].mmap_ptr, g_storage.recipients[r].mmap_size, MS_SYNC);
-            munmap(g_storage.recipients[r].mmap_ptr, g_storage.recipients[r].mmap_size);
-            g_storage.recipients[r].mmap_ptr = NULL;
+    for (int sh = 0; sh < g_num_shards; sh++)
+    for (int r = 0; r < g_shards[sh].storage.recipient_count; r++) {
+        Recipient *rp = &g_shards[sh].storage.recipients[r];
+        if (rp->mmap_ptr) {
+            safe_msync(rp->mmap_ptr, rp->mmap_size, MS_SYNC);
+            munmap(rp->mmap_ptr, rp->mmap_size);
+            rp->mmap_ptr = NULL;
         }
-        if (g_storage.recipients[r].fd >= 0) {
-            fsync(g_storage.recipients[r].fd);
-            close(g_storage.recipients[r].fd);
-            g_storage.recipients[r].fd = -1;
+        if (rp->fd >= 0) {
+            fsync(rp->fd);
+            close(rp->fd);
+            rp->fd = -1;
         }
     }
 }
@@ -230,7 +232,8 @@ int alert_db_load_recipients(void) {
                 uint64_t id; memcpy(&id, p, 8);
                 if (id == 0) break; 
                 
-                if (id > g_storage.max_alert_id) g_storage.max_alert_id = id;
+                int _sh = shard_index_for_hash(rec->hash);
+                if (id > g_shards[_sh].storage.max_alert_id) g_shards[_sh].storage.max_alert_id = id;
                 if (rec->count >= rec->capacity) {
                     rec->capacity += 128;
                     rec->alerts = realloc(rec->alerts, rec->capacity * sizeof(Alert));
@@ -498,10 +501,12 @@ void alert_db_background_vacuum(void) {
     time_t logical_now = get_cluster_logical_time();
     log_event("DEBUG", -1, NULL, 0,
               "[VACUUM] Background check started: recipients=%d, threshold=%d%%, now=%ld",
-              g_storage.recipient_count, vacuum_threshold, (long)logical_now);
+              storage_total_recipients(), vacuum_threshold, (long)logical_now);
 
-    for (int r = 0; r < g_storage.recipient_count; r++) {
-        Recipient *rec = &g_storage.recipients[r];
+    for (int sh = 0; sh < g_num_shards; sh++)
+    for (int r = 0; r < g_shards[sh].storage.recipient_count; r++) {
+        StorageCtx *st = &g_shards[sh].storage;
+        Recipient *rec = &st->recipients[r];
         log_event("DEBUG", -1, NULL, 0,
                   "[VACUUM] Recipient[%d]: fd=%d, count=%d, used_size=%zu bytes (%.2f MB), waste_count=%d",
                   r, rec->fd, rec->count, rec->used_size,

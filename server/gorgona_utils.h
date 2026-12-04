@@ -136,11 +136,7 @@ void shards_init(int num_shards);     /* clamps to [1, MAX_SHARDS] */
 int shard_index_for_hash(const unsigned char *hash);
 
 /* Max alert id across all shards (atomic CAS-max when shards go parallel). */
-/* Legacy alias: sites that still assume single-shard layout. Every use here
- * must be converted to a shard loop before g_num_shards > 1 is allowed
- * (Phase 6b gate). */
-#define g_storage (g_shards[0].storage)
-
+int storage_total_recipients(void);   /* sum across shards */
 uint64_t storage_get_max_alert_id(void);
 void storage_bump_max_alert_id(uint64_t id);
 /* Connection state: sockets and their subscriber records.
