@@ -6,6 +6,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/resource.h>
 #include <string.h>
 #include <unistd.h>
 #include <arpa/inet.h>
@@ -362,7 +363,21 @@ int main(int argc, char *argv[]) {
     max_alert_ttl = max_ttl_config;
     vacuum_threshold = vacuum_threshold_config;
     vacuum_check_interval = vacuum_check_interval_config;
-    max_clients = (max_clients_config > MAX_CLIENTS) ? MAX_CLIENTS : max_clients_config;
+    /* Slot pool ceiling: config value, bounded by RLIMIT_NOFILE reserve. */
+    int hard_cap = MAX_CLIENTS;
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0) {
+        long avail = (rl.rlim_cur == RLIM_INFINITY) ? 1048576L : (long)rl.rlim_cur - 64;
+        if (avail < 16) avail = 16;
+        if (avail > 65536) avail = 65536;   /* absolute sanity ceiling */
+        hard_cap = (int)avail;
+    }
+    int slot_capacity = (hard_cap > max_clients_config) ? hard_cap : max_clients_config;
+    max_clients = (max_clients_config > hard_cap) ? hard_cap : max_clients_config;
+    conn_ctx_init(slot_capacity);
+    log_event("INFO", -1, NULL, 0, "Slot pool: capacity=%d max_clients=%d (config %d, rlimit-cur %ld)",
+              slot_capacity, max_clients, max_clients_config,
+              (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) ? (long)rl.rlim_cur : -1L);
     max_log_size = max_log_size_config;
     max_message_size = max_message_size_config;
     use_disk_db = use_disk_db_config;
@@ -403,12 +418,7 @@ int main(int argc, char *argv[]) {
     g_storage.recipient_count = 0;
     g_storage.recipient_capacity = 0;
 
-    for (int i = 0; i < MAX_CLIENTS; i++) {
-        g_conn.client_sockets[i] = 0;
-        g_conn.subscribers[i].sock = 0;
-        g_conn.subscribers[i].mode = 0;
-        g_conn.subscribers[i].pubkey_hash[0] = '\0';
-    }
+    /* Arrays are calloc'ed by conn_ctx_init; nothing else to reset. */
 
     /* Initialize database if disk storage is enabled */
     if (use_disk_db) {
@@ -445,7 +455,10 @@ int main(int argc, char *argv[]) {
         exit(EXIT_FAILURE);
     }
 
-    if (listen(server_fd, 128) < 0) {
+    /* Backlog must absorb connection storms at the 10k slot scale; the
+     * kernel clamps it to net.core.somaxconn anyway. */
+    int backlog = max_clients > 1024 ? max_clients : 1024;
+    if (listen(server_fd, backlog) < 0) {
         log_event("ERROR", -1, NULL, 0, "Listen failed: %s", strerror(errno));
         exit(EXIT_FAILURE);
     }

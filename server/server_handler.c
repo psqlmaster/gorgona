@@ -160,7 +160,9 @@ void cleanup_subscriber(int index) {
     }
 
     close(sd);
+    conn_fd_slot_map(sd, -1);
     g_conn.client_sockets[index] = 0;
+    conn_slot_release(index);
     g_conn.subscribers[index].sock = 0;
     g_conn.subscribers[index].type = SUB_TYPE_CLIENT;
     g_conn.subscribers[index].auth_state = AUTH_NONE;
@@ -436,10 +438,11 @@ void try_connect_peers() {
                 continue;
             }
             /* Регистрируем новый исходящий сокет */
-            int i;
-            for (i = 0; i < max_clients; i++) {
-                if (g_conn.client_sockets[i] == 0) {
+            int i = conn_slot_alloc();
+            if (i >= 0) {
+                {
                     g_conn.client_sockets[i] = sd;
+                    conn_fd_slot_map(sd, i);
                     Subscriber *sub = &g_conn.subscribers[i];
                     sub->sock = sd;
                     strncpy(sub->ip_address, resolved_ip, sizeof(sub->ip_address) - 1);
@@ -455,10 +458,10 @@ void try_connect_peers() {
                                             sync_psk, max_alerts, max_alert_ttl, port);
                     enqueue_message(i, auth_msg, (size_t)auth_len);
                     attempts++;
-                    break;
                 }
+            } else {
+                close(sd);
             }
-            if (i == max_clients) close(sd);
             break; /* один успешный rp достаточно */
         }
         freeaddrinfo(res);
@@ -950,7 +953,9 @@ static void process_client_input(int i, int sd, int server_fd) {
                                     /* --- PARENT PROCESS --- */
                                     /* Close our reference to this socket as it's now handled by the child */
                                     close(sd);
+                                    conn_fd_slot_map(sd, -1);
                                     g_conn.client_sockets[i] = 0;
+                                    conn_slot_release(i);
                                     if (sub->in_buffer) {
                                         free(sub->in_buffer);
                                         sub->in_buffer = NULL;
@@ -1188,8 +1193,14 @@ void run_server(int server_fd) {
             strncpy(log_level, lvl_tmp, 31);
             log_level[31] = '\0';
 
-            /* max_clients: allow both increase and decrease (capped by MAX_CLIENTS) */
-            if (mc_tmp > MAX_CLIENTS) mc_tmp = MAX_CLIENTS;
+            /* max_clients: allow both increase and decrease, capped by the
+             * pool allocated at startup (RLIMIT-aware). */
+            if (mc_tmp > g_conn.capacity) {
+                log_event("WARN", -1, NULL, 0,
+                          "max_clients %d exceeds startup capacity %d (ulimit), keeping %d",
+                          mc_tmp, g_conn.capacity, max_clients);
+                mc_tmp = max_clients;
+            }
             if (mc_tmp < 1) mc_tmp = 1;
             if (mc_tmp < max_clients) {
                 /* Slots beyond the new limit are no longer serviced — close them cleanly */
@@ -1374,10 +1385,10 @@ void run_server(int server_fd) {
                     continue;
                 }
 
-                int i;
-                for (i = 0; i < max_clients; i++) {
-                    if (g_conn.client_sockets[i] == 0) {
+                int i = conn_slot_alloc();
+                if (i >= 0) {
                         g_conn.client_sockets[i] = new_socket;
+                        conn_fd_slot_map(new_socket, i);
                         g_conn.subscribers[i].sock = new_socket;
                         inet_ntop(AF_INET, &address.sin_addr, g_conn.subscribers[i].ip_address, INET_ADDRSTRLEN);
 
@@ -1412,10 +1423,9 @@ void run_server(int server_fd) {
                             g_conn.subscribers[i].ep_events = EPOLLIN;
 
                         log_event("DEBUG", new_socket, g_conn.subscribers[i].ip_address, g_conn.subscribers[i].port, "New connection");
-                        break;
-                    }
-                }
-                if (i == max_clients) {
+                } else {
+                    fprintf(stderr, "REJECT diag: slot=%d top=%d cap=%d maxc=%d\n",
+                            i, g_conn.slot_top, g_conn.capacity, max_clients);
                     char *error_msg = "Error: Too many clients\n";
                     send(new_socket, error_msg, strlen(error_msg), 0);
                     log_event("WARN", new_socket, inet_ntoa(address.sin_addr), ntohs(address.sin_port), "Connection refused: MAX_CLIENTS reached");
@@ -1428,10 +1438,8 @@ void run_server(int server_fd) {
         for (int k = 0; k < n_evs; k++) {
             int efd = evs[k].data.fd;
             if (efd == server_fd || (g_wake_fd >= 0 && efd == g_wake_fd)) continue;
-            int i;
-            for (i = 0; i < max_clients; i++)
-                if (g_conn.client_sockets[i] == efd) break;
-            if (i == max_clients) continue;   /* slot already recycled */
+            int i = conn_find_slot_by_fd(efd);
+            if (i < 0) continue;   /* slot already recycled */
             sd = efd;
 
             if (evs[k].events & (EPOLLOUT | EPOLLERR | EPOLLHUP)) {

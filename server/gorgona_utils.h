@@ -123,14 +123,33 @@ typedef struct {
 
 extern StorageCtx g_storage;
 /* Connection state: sockets and their subscriber records.
- * Indexed by slot number; the free-list in a later phase keeps the layout. */
+ * Heap arrays sized at startup (config max_clients, capped by RLIMIT_NOFILE);
+ * slots are handed out through a free-list stack. client_sockets[i]==0
+ * still means "slot free" for every scanner in the codebase. */
 typedef struct {
-    int client_sockets[MAX_CLIENTS];
-    Subscriber subscribers[MAX_CLIENTS];
+    int *client_sockets;
+    Subscriber *subscribers;
+    int capacity;          /* allocated array size, fixed at startup */
+    int *slot_stack;       /* free slot indices (stack) */
+    int slot_top;          /* number of entries in slot_stack */
+    int next_fresh;        /* lowest never-used slot index */
+    int *fd_slot;          /* fd -> slot reverse map, -1 when unknown */
+    int fd_slot_cap;       /* size of fd_slot */
 } ConnCtx;
 
 extern ConnCtx g_conn;
-extern int max_clients;
+extern int max_clients;    /* active limit (<= capacity), tunable at reload */
+
+/* Allocate all connection arrays for `cap` slots. Call once at startup. */
+void conn_ctx_init(int cap);
+/* Take a free slot index, -1 when the pool is exhausted. */
+int conn_slot_alloc(void);
+/* Return a slot to the pool (does not touch its state). */
+void conn_slot_release(int slot);
+/* Slot owning fd, -1 unknown; O(1) via reverse map with scan fallback. */
+int conn_find_slot_by_fd(int fd);
+/* Maintain the fd -> slot reverse map (pass slot=-1 to unmap). */
+void conn_fd_slot_map(int fd, int slot);
 extern size_t max_log_size;
 extern char log_level[32];
 extern size_t max_message_size;
