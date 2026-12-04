@@ -65,5 +65,11 @@ services:
     volumes:
       - ./node-e.conf:/etc/gorgona/gorgonad.conf:ro
       - ./client.conf:/etc/gorgona/gorgona.conf:ro
+      # node-e runs with use_disk_db=true, the named volume keeps the alert db
+      # across container recreations so reload-from-disk is part of every redeploy
+      - node-e-data:/var/lib/gorgona
     ports:
       - "17775:7777"
+
+volumes:
+  node-e-data:
