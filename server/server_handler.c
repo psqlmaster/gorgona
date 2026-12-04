@@ -42,8 +42,6 @@ extern Subscriber subscribers[];
 extern int vacuum_check_interval;
 extern int vacuum_threshold;
 extern int use_disk_db;
-extern Recipient *recipients;
-extern int recipient_count;
 
 time_t server_start_time = 0;
 
@@ -531,9 +529,9 @@ void run_server(int server_fd) {
                       sync_interval, log_level, vacuum_threshold);
 
             /* --- Force vacuum pass after reload (new threshold / disk bloat) --- */
-            if (use_disk_db && recipients && recipient_count > 0) {
-                for (int r = 0; r < recipient_count; r++) {
-                    Recipient *rec = &recipients[r];
+            if (use_disk_db && g_storage.recipients && g_storage.recipient_count > 0) {
+                for (int r = 0; r < g_storage.recipient_count; r++) {
+                    Recipient *rec = &g_storage.recipients[r];
                     if (rec->fd < 0 && rec->count == 0)
                         continue;
                     int waste_limit = (max_alerts * vacuum_threshold) / 100;
@@ -624,7 +622,7 @@ void run_server(int server_fd) {
         if (last_vacuum_check == 0) last_vacuum_check = logical_now;
 
         if ((logical_now - last_vacuum_check) >= vacuum_check_interval) {
-            if (use_disk_db && recipients && recipient_count > 0) {
+            if (use_disk_db && g_storage.recipients && g_storage.recipient_count > 0) {
                 uint64_t t_vac = metrics_now_us();
                 alert_db_background_vacuum();
                 metrics_record(NULL, &m_vacuum_us_total, &m_vacuum_us_max, metrics_now_us() - t_vac);
@@ -997,8 +995,8 @@ void run_server(int server_fd) {
                                             int dbg_tombstone_active = 0;
                                             int dbg_locked = 0;          /* unlock_at > now */
                                             int dbg_normal_live = 0;
-                                            for (int r = 0; r < recipient_count; r++) {
-                                                Recipient *rec = &recipients[r];
+                                            for (int r = 0; r < g_storage.recipient_count; r++) {
+                                                Recipient *rec = &g_storage.recipients[r];
                                                 total_waste += rec->waste_count;
                                                 total_bytes += rec->used_size;
                                                 for (int a = 0; a < rec->count; a++) {
@@ -1044,8 +1042,8 @@ void run_server(int server_fd) {
                                                       dbg_locked, dbg_normal_live, live_alerts);
                                             /* Per-recipient breakdown (только если log_level debug) */
                                             if (log_level[0] == 'd' || log_level[0] == 'D') {
-                                                for (int r = 0; r < recipient_count; r++) {
-                                                    Recipient *rec = &recipients[r];
+                                                for (int r = 0; r < g_storage.recipient_count; r++) {
+                                                    Recipient *rec = &g_storage.recipients[r];
                                                     int rec_live = 0;
                                                     int rec_tomb = 0;
                                                     int rec_active = 0;
@@ -1121,7 +1119,7 @@ void run_server(int server_fd) {
                                                 active_clients, max_clients,
                                                 authenticated_peers, remote_peer_count,
                                                 use_disk_db ? "Persistent (Disk)" : "Ephemeral (Memory)",
-                                                recipient_count, live_alerts, current_max_id,
+                                                g_storage.recipient_count, live_alerts, current_max_id,
                                                 (double)total_bytes / (1024 * 1024), total_waste, vacuum_threshold, vacuum_check_interval,
                                                 oldest_time_str, pulse_time_str,
                                                 max_alerts, max_alert_ttl, (double)max_alert_ttl / 86400.0,

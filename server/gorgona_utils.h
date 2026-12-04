@@ -101,9 +101,17 @@ typedef struct {
 
 /* Global variables */
 extern FILE *log_file;
-extern Recipient *recipients;
-extern int recipient_count;
-extern int recipient_capacity;
+
+/* Storage state: recipient chains and the cluster max id.
+ * One instance for now; sharded core workers get one per shard later. */
+typedef struct {
+    Recipient *recipients;
+    int recipient_count;
+    int recipient_capacity;
+    uint64_t max_alert_id;
+} StorageCtx;
+
+extern StorageCtx g_storage;
 extern int client_sockets[MAX_CLIENTS];
 extern Subscriber subscribers[MAX_CLIENTS];
 extern int max_clients;

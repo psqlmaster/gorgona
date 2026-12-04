@@ -27,9 +27,7 @@
 #include <sys/time.h>
 
 FILE *log_file = NULL;
-Recipient *recipients = NULL;
-int recipient_count = 0;
-int recipient_capacity = 0;
+StorageCtx g_storage = {0};
 int max_alerts = DEFAULT_MAX_ALERTS;
 size_t max_log_size = DEFAULT_MAX_LOG_SIZE;
 char log_level[32] = DEFAULT_LOG_LEVEL;
@@ -41,7 +39,6 @@ int repl_ring_head = 0;
 PeerConfig remote_peers[MAX_PEERS];
 int remote_peer_count = 0;
 char sync_psk[64] = DEFAULT_SYNC_PSK;
-uint64_t global_max_alert_id = 0;
 int max_alert_ttl = DEFAULT_MAX_ALERT_TTL;
 
 /**
@@ -193,9 +190,9 @@ void free_alert(Alert *alert) {
 
 Recipient *find_recipient(const unsigned char *hash) {
     if (!hash) return NULL;
-    for (int i = 0; i < recipient_count; i++) {
-        if (memcmp(recipients[i].hash, hash, PUBKEY_HASH_LEN) == 0) {
-            return &recipients[i];
+    for (int i = 0; i < g_storage.recipient_count; i++) {
+        if (memcmp(g_storage.recipients[i].hash, hash, PUBKEY_HASH_LEN) == 0) {
+            return &g_storage.recipients[i];
         }
     }
     return NULL;
@@ -206,15 +203,15 @@ Recipient *add_recipient(const unsigned char *hash) {
     Recipient *existing = find_recipient(hash);
     if (existing) return existing;
 
-    if (recipient_count >= recipient_capacity) {
-        int new_cap = recipient_capacity + INITIAL_RECIPIENT_CAPACITY;
-        Recipient *new_recipients = realloc(recipients, sizeof(Recipient) * new_cap);
+    if (g_storage.recipient_count >= g_storage.recipient_capacity) {
+        int new_cap = g_storage.recipient_capacity + INITIAL_RECIPIENT_CAPACITY;
+        Recipient *new_recipients = realloc(g_storage.recipients, sizeof(Recipient) * new_cap);
         if (!new_recipients) return NULL;
-        recipients = new_recipients;
-        recipient_capacity = new_cap;
+        g_storage.recipients = new_recipients;
+        g_storage.recipient_capacity = new_cap;
     }
 
-    Recipient *rec = &recipients[recipient_count];
+    Recipient *rec = &g_storage.recipients[g_storage.recipient_count];
     memset(rec, 0, sizeof(Recipient));
     memcpy(rec->hash, hash, PUBKEY_HASH_LEN);
     rec->fd = -1; /* Important: Initialize to -1, not 0 */
@@ -222,7 +219,7 @@ Recipient *add_recipient(const unsigned char *hash) {
     rec->alerts = malloc(sizeof(Alert) * rec->capacity);
     if (!rec->alerts) return NULL;
     
-    recipient_count++;
+    g_storage.recipient_count++;
     return rec;
 }
 
@@ -231,17 +228,17 @@ Recipient *add_recipient(const unsigned char *hash) {
  * This is O(1) and safe for single-threaded event loops.
  */
 void remove_recipient_at_index(int index) {
-    if (index < 0 || index >= recipient_count) return;
+    if (index < 0 || index >= g_storage.recipient_count) return;
     /* We are clearing the alerts and the alert array for this recipient */
-    for (int j = 0; j < recipients[index].count; j++) {
-        free_alert(&recipients[index].alerts[j]);
+    for (int j = 0; j < g_storage.recipients[index].count; j++) {
+        free_alert(&g_storage.recipients[index].alerts[j]);
     }
-    free(recipients[index].alerts);
+    free(g_storage.recipients[index].alerts);
 
-    if (index < recipient_count - 1) {
-        memcpy(&recipients[index], &recipients[recipient_count - 1], sizeof(Recipient));
+    if (index < g_storage.recipient_count - 1) {
+        memcpy(&g_storage.recipients[index], &g_storage.recipients[g_storage.recipient_count - 1], sizeof(Recipient));
     }
-    recipient_count--;
+    g_storage.recipient_count--;
 }
 
 /**
@@ -483,7 +480,7 @@ static int add_alert_impl(const unsigned char *pubkey_hash, time_t unlock_at, ti
     rec->last_hash = rec->alerts[rec->count - 1].curr_hash;
 
     add_to_repl_ring(alert->id, pubkey_hash);
-    if (alert->id > global_max_alert_id) global_max_alert_id = alert->id;
+    if (alert->id > g_storage.max_alert_id) g_storage.max_alert_id = alert->id;
 
     /* 6. PERSISTENCE */
     if (use_disk_db) {
@@ -588,7 +585,7 @@ void notify_subscribers(const unsigned char *pubkey_hash, Alert *new_alert) {
 } 
 
 /**
- * Iterates through all recipients and sends relevant encrypted alerts to a subscriber.
+ * Iterates through all g_storage.recipients and sends relevant encrypted alerts to a subscriber.
  * 
  * This function handles various listening modes (LIVE, ALL, LOCK, LAST, SINGLE)
  * and applies filters based on recipient public key hashes. It also performs
@@ -604,8 +601,8 @@ void notify_subscribers(const unsigned char *pubkey_hash, Alert *new_alert) {
  */
 void send_current_alerts(int sub_index, int mode, const char *pubkey_hash_b64_filter, int count) {
     time_t now = time(NULL);
-    for (int r = 0; r < recipient_count; ) {
-        Recipient *rec = &recipients[r];
+    for (int r = 0; r < g_storage.recipient_count; ) {
+        Recipient *rec = &g_storage.recipients[r];
         clean_expired_alerts(rec);
         if (rec->count == 0 && use_disk_db) {
             if (alert_db_sync(rec) == 1) {
@@ -822,7 +819,7 @@ void broadcast_replication(const unsigned char *pubkey_hash, Alert *alert, int e
  * Returns 0 if the database is empty.
  */
 uint64_t get_max_alert_id() {
-    return global_max_alert_id;
+    return g_storage.max_alert_id;
 }
 
 /* 
@@ -870,8 +867,8 @@ void run_global_maintenance(void) {
     time_t cluster_now = (max_id > 0) ? snowflake_to_timestamp(max_id) : now;
     
     /* --- LAYER 1: Storage & Memory Cleanup --- */
-    for (int i = 0; i < recipient_count; ) {
-        Recipient *rec = &recipients[i];
+    for (int i = 0; i < g_storage.recipient_count; ) {
+        Recipient *rec = &g_storage.recipients[i];
         /* Снять expired из RAM + увеличить waste_count */
         clean_expired_alerts_logic(rec, cluster_now);
         /* Лимит числа алертов на ключ */
