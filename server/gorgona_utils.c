@@ -28,6 +28,7 @@
 
 FILE *log_file = NULL;
 StorageCtx g_storage = {0};
+ConnCtx g_conn = {0};
 int max_alerts = DEFAULT_MAX_ALERTS;
 size_t max_log_size = DEFAULT_MAX_LOG_SIZE;
 char log_level[32] = DEFAULT_LOG_LEVEL;
@@ -382,9 +383,9 @@ static int add_alert_impl(const unsigned char *pubkey_hash, time_t unlock_at, ti
     const char *client_ip = NULL;
     int client_port = 0;
     for (int i = 0; i < max_clients; i++) {
-        if (subscribers[i].sock == client_fd) {
-            client_ip = subscribers[i].ip_address;
-            client_port = subscribers[i].port;
+        if (g_conn.subscribers[i].sock == client_fd) {
+            client_ip = g_conn.subscribers[i].ip_address;
+            client_port = g_conn.subscribers[i].port;
             break;
         }
     }
@@ -556,12 +557,12 @@ void notify_subscribers(const unsigned char *pubkey_hash, Alert *new_alert) {
         if (len > 0) {
             size_t actual_len = (size_t)len;
             for (int j = 0; j < max_clients; j++) {
-                if (client_sockets[j] > 0 && subscribers[j].mode != 0) {
-                    bool match_hash = (subscribers[j].pubkey_hash[0] == '\0' || 
-                                       strcmp(subscribers[j].pubkey_hash, pubkey_hash_b64) == 0);
+                if (g_conn.client_sockets[j] > 0 && g_conn.subscribers[j].mode != 0) {
+                    bool match_hash = (g_conn.subscribers[j].pubkey_hash[0] == '\0' || 
+                                       strcmp(g_conn.subscribers[j].pubkey_hash, pubkey_hash_b64) == 0);
                     if (!match_hash) continue;
                     bool send_it = false;
-                    int mode = subscribers[j].mode;
+                    int mode = g_conn.subscribers[j].mode;
                     uint64_t m_id = get_max_alert_id();
                     time_t cluster_time = (m_id > 0) ? snowflake_to_timestamp(m_id) : time(NULL);
                     bool is_locked = (new_alert->unlock_at > cluster_time); 
@@ -594,7 +595,7 @@ void notify_subscribers(const unsigned char *pubkey_hash, Alert *new_alert) {
  * For MODE_ALL, an optional 'count' can be provided to send the 'N' most
  * recent historical alerts before entering the live subscription state.
  * 
- * @param sub_index Index of the client in the global subscribers array.
+ * @param sub_index Index of the client in the global g_conn.subscribers array.
  * @param mode The subscription mode (determines which alerts are sent).
  * @param pubkey_hash_b64_filter Optional filter for a specific recipient.
  * @param count Maximum number of historical alerts to send (used in MODE_LAST and counted MODE_ALL).
@@ -677,7 +678,7 @@ void send_current_alerts(int sub_index, int mode, const char *pubkey_hash_b64_fi
         r++;
     }
     if (mode == MODE_LAST || mode == MODE_SINGLE) {
-        subscribers[sub_index].close_after_send = true;
+        g_conn.subscribers[sub_index].close_after_send = true;
     }
 }
 
@@ -779,31 +780,31 @@ void broadcast_replication(const unsigned char *pubkey_hash, Alert *alert, int e
 
         if (exclude_fd > 0) {
             for (int k = 0; k < max_clients; k++) {
-                if (client_sockets[k] == exclude_fd) {
-                    strncpy(sender_ip, subscribers[k].ip_address, sizeof(sender_ip)-1);
-                    sender_node = subscribers[k].node_ptr;
+                if (g_conn.client_sockets[k] == exclude_fd) {
+                    strncpy(sender_ip, g_conn.subscribers[k].ip_address, sizeof(sender_ip)-1);
+                    sender_node = g_conn.subscribers[k].node_ptr;
                     break;
                 }
             }
         }
 
         for (int i = 0; i < max_clients; i++) {
-            if (client_sockets[i] > 0 && 
-                subscribers[i].type == SUB_TYPE_PEER && 
-                subscribers[i].auth_state == AUTH_OK && 
-                client_sockets[i] != exclude_fd) {
+            if (g_conn.client_sockets[i] > 0 && 
+                g_conn.subscribers[i].type == SUB_TYPE_PEER && 
+                g_conn.subscribers[i].auth_state == AUTH_OK && 
+                g_conn.client_sockets[i] != exclude_fd) {
                 
                 /* ПРАВКА 3: УМНОЕ СРАВНЕНИЕ АДРЕСОВ ЧЕРЕЗ L2 ТАБЛИЦУ */
-                if (sender_node && subscribers[i].node_ptr == sender_node) continue;
+                if (sender_node && g_conn.subscribers[i].node_ptr == sender_node) continue;
                 
                 // Если мы знаем IP отправителя, проверяем через mesh_addr_compare,
                 // не является ли целевой пир тем же самым узлом (по всем его IP)
                 if (sender_ip[0] != '\0') {
-                    if (mesh_addr_compare(subscribers[i].node_ptr, sender_ip)) continue;
+                    if (mesh_addr_compare(g_conn.subscribers[i].node_ptr, sender_ip)) continue;
                 }
                 
                 // Защита от "самого себя" (если нода подключилась к своему внешнему IP)
-                if (is_local_ip(subscribers[i].ip_address)) continue;
+                if (is_local_ip(g_conn.subscribers[i].ip_address)) continue;
 
                 enqueue_message(i, repl_msg, (size_t)len);
             }
@@ -938,13 +939,13 @@ void run_global_maintenance(void) {
              * CRITICAL CHANGE: We check for AUTH_OK only. 
              * This allows both Peers (Servers) and Authorized Clients to receive L2 updates.
              */
-            if (client_sockets[i] > 0 && subscribers[i].auth_state == AUTH_OK) {
+            if (g_conn.client_sockets[i] > 0 && g_conn.subscribers[i].auth_state == AUTH_OK) {
                 
                 /* [PING / HEARTBEAT] 
                  * We send PINGs only to other Nodes (Peers) to calculate RTT/Score. 
                  * Standard clients don't need their latency measured by the server.
                  */
-                if (subscribers[i].type == SUB_TYPE_PEER) {
+                if (g_conn.subscribers[i].type == SUB_TYPE_PEER) {
                     struct timeval tv;
                     gettimeofday(&tv, NULL);
                     uint64_t ts = (uint64_t)tv.tv_sec * 1000 + (tv.tv_usec / 1000);
@@ -982,9 +983,9 @@ void run_global_maintenance(void) {
     if (now - last_periodic_chain_sync >= 60) {
         last_periodic_chain_sync = now;
         for (int i = 0; i < max_clients; i++) {
-            if (client_sockets[i] > 0 && 
-                subscribers[i].type == SUB_TYPE_PEER && 
-                subscribers[i].auth_state == AUTH_OK) {
+            if (g_conn.client_sockets[i] > 0 && 
+                g_conn.subscribers[i].type == SUB_TYPE_PEER && 
+                g_conn.subscribers[i].auth_state == AUTH_OK) {
                 mesh_request_chain_sync(i);
             }
         }

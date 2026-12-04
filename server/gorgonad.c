@@ -30,8 +30,6 @@ volatile sig_atomic_t reload_cfg_requested = 0;
 volatile sig_atomic_t shutdown_requested = 0;
 
 /* Global server state */
-int client_sockets[MAX_CLIENTS];
-Subscriber subscribers[MAX_CLIENTS];
 int max_clients;
 int verbose = 0;
 int port;
@@ -59,8 +57,8 @@ void perform_graceful_shutdown(void) {
     alert_db_close_all();
     /* Close all client and peer connections */
     for (int i = 0; i < max_clients; i++) {
-        if (client_sockets[i] > 0) {
-            close(client_sockets[i]);
+        if (g_conn.client_sockets[i] > 0) {
+            close(g_conn.client_sockets[i]);
         }
     }
     /* Close log file if it's not stdout */
@@ -406,10 +404,10 @@ int main(int argc, char *argv[]) {
     g_storage.recipient_capacity = 0;
 
     for (int i = 0; i < MAX_CLIENTS; i++) {
-        client_sockets[i] = 0;
-        subscribers[i].sock = 0;
-        subscribers[i].mode = 0;
-        subscribers[i].pubkey_hash[0] = '\0';
+        g_conn.client_sockets[i] = 0;
+        g_conn.subscribers[i].sock = 0;
+        g_conn.subscribers[i].mode = 0;
+        g_conn.subscribers[i].pubkey_hash[0] = '\0';
     }
 
     /* Initialize database if disk storage is enabled */

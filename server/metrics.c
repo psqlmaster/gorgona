@@ -91,9 +91,9 @@ static int build_prometheus_payload(char *buf, size_t max_len) {
     int active_clients = 0;
     int authenticated_peers = 0;
     for (int j = 0; j < max_clients; j++) {
-        if (client_sockets[j] > 0) {
-            if (subscribers[j].type == SUB_TYPE_PEER && subscribers[j].auth_state == AUTH_OK) authenticated_peers++;
-            else if (subscribers[j].type == SUB_TYPE_CLIENT) active_clients++;
+        if (g_conn.client_sockets[j] > 0) {
+            if (g_conn.subscribers[j].type == SUB_TYPE_PEER && g_conn.subscribers[j].auth_state == AUTH_OK) authenticated_peers++;
+            else if (g_conn.subscribers[j].type == SUB_TYPE_CLIENT) active_clients++;
         }
     }
     pos += snprintf(buf + pos, max_len - pos,
@@ -164,7 +164,7 @@ static int build_prometheus_payload(char *buf, size_t max_len) {
     /* Performance counters: handler latencies, ingest results, queue depth */
     uint64_t oq_msgs = 0, oq_bytes = 0;
     for (int j = 0; j < max_clients; j++) {
-        for (OutBuffer *b = subscribers[j].out_head; b; b = b->next) {
+        for (OutBuffer *b = g_conn.subscribers[j].out_head; b; b = b->next) {
             oq_msgs++;
             oq_bytes += b->len;
         }

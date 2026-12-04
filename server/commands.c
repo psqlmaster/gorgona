@@ -97,7 +97,7 @@ static void process_get_chain_sample(int i, char *buffer) {
  * Также увеличена глубина поиска ancestor.
  */
 static void process_chain_sample(int i, char *buffer) {
-    Subscriber *sub = &subscribers[i];
+    Subscriber *sub = &g_conn.subscribers[i];
     char *rest = strdup(buffer + 13);
     if (!rest) return;
     char *hash_b64   = strtok(rest, "|");
@@ -258,7 +258,7 @@ static void process_sync_range(int i, char *buffer) {
     }
     free(raw_hash); free(rest);
     /* Синхронизация закончилась */
-    if (subscribers[i].sock == chain_sync_owner_fd) {
+    if (g_conn.subscribers[i].sock == chain_sync_owner_fd) {
         chain_sync_in_progress = false;
         chain_sync_owner_fd = -1;
     }
@@ -282,7 +282,7 @@ static void process_sync_rec(int i, char *buffer) {
     }
     free(raw_hash);
     /* Синхронизация закончилась */
-    if (subscribers[i].sock == chain_sync_owner_fd) {
+    if (g_conn.subscribers[i].sock == chain_sync_owner_fd) {
         chain_sync_in_progress = false;
         chain_sync_owner_fd = -1;
     }
@@ -309,7 +309,7 @@ void mesh_request_chain_sync(int sub_index) {
     last_global_request = now;
     chain_sync_in_progress = true;
     chain_sync_started_at  = now;
-    chain_sync_owner_fd    = subscribers[sub_index].sock;
+    chain_sync_owner_fd    = g_conn.subscribers[sub_index].sock;
     for (int r = 0; r < g_storage.recipient_count; r++) {
         Recipient *rec = &g_storage.recipients[r];
         if (rec->count == 0) continue;
@@ -336,7 +336,7 @@ void mesh_request_chain_sync(int sub_index) {
  * Updated to use the insertion index from add_alert for precise notification.
  */
 static void process_send(int i, char *buffer) {
-    Subscriber *sub = &subscribers[i];
+    Subscriber *sub = &g_conn.subscribers[i];
     int sd = sub->sock;
 
     char *rest = strdup(buffer + 5);
@@ -393,7 +393,7 @@ static void process_send(int i, char *buffer) {
                                  "Alert ID: %" PRIu64 " added successfully", assigned_id);
             enqueue_message(i, success_msg, (size_t)s_len);
             
-            /* 2. Notify other subscribers and peers using the CORRECT index */
+            /* 2. Notify other g_conn.subscribers and peers using the CORRECT index */
             notify_subscribers(pubkey_hash, new_a);
             broadcast_replication(pubkey_hash, new_a, sd);
 
@@ -403,10 +403,10 @@ static void process_send(int i, char *buffer) {
             snprintf(nudge, sizeof(nudge), "MAXID_NUDGE|%" PRIu64, my_new_max);
             
             for (int p = 0; p < max_clients; p++) {
-                if (client_sockets[p] > 0 && 
-                    subscribers[p].type == SUB_TYPE_PEER && 
-                    subscribers[p].auth_state == AUTH_OK &&
-                    client_sockets[p] != sd) {
+                if (g_conn.client_sockets[p] > 0 && 
+                    g_conn.subscribers[p].type == SUB_TYPE_PEER && 
+                    g_conn.subscribers[p].auth_state == AUTH_OK &&
+                    g_conn.client_sockets[p] != sd) {
                     send_mgmt_command(p, nudge);
                 }
             }
@@ -433,7 +433,7 @@ static void process_send(int i, char *buffer) {
  * Handles the "LISTEN|" command logic
  */
 static void process_listen(int i, char *buffer) {
-    Subscriber *sub = &subscribers[i];
+    Subscriber *sub = &g_conn.subscribers[i];
     char *rest = strdup(buffer + 7);
     if (!rest) return;
 
@@ -492,7 +492,7 @@ static void process_listen(int i, char *buffer) {
  * Handles the legacy "SUBSCRIBE " command logic
  */
 static void process_subscribe(int i, char *buffer) {
-    Subscriber *sub = &subscribers[i];
+    Subscriber *sub = &g_conn.subscribers[i];
     char *rest = strdup(buffer + 10);
     if (!rest) return;
 
@@ -566,7 +566,7 @@ static void process_subscribe(int i, char *buffer) {
  * Updated to trigger Hash Chain Sync immediately for Peers.
  */
 static void process_auth(int i, char *buffer) {
-    Subscriber *sub = &subscribers[i];
+    Subscriber *sub = &g_conn.subscribers[i];
     char *copy = strdup(buffer + 5); /* Skip "AUTH|" */
     if (!copy) return;
 
@@ -663,7 +663,7 @@ static void process_auth(int i, char *buffer) {
 static void process_repl(int i, char *buffer) {
     struct timeval start_tv;
     gettimeofday(&start_tv, NULL);
-    Subscriber *sub = &subscribers[i];
+    Subscriber *sub = &g_conn.subscribers[i];
     if (sub->auth_state != AUTH_OK) return;
     size_t repl_bytes = strlen(buffer);
     char *rest = strdup(buffer + 5);
@@ -740,8 +740,8 @@ static void process_repl(int i, char *buffer) {
                                                     char notify_cmd[64];
                                                     int n_len = snprintf(notify_cmd, sizeof(notify_cmd), "REVOKE|%" PRIu64, victim_id);
                                                     for (int s = 0; s < max_clients; s++) {
-                                                        if (client_sockets[s] > 0 && subscribers[s].type == SUB_TYPE_CLIENT) {
-                                                            if (subscribers[s].pubkey_hash[0] == '\0' || strcmp(subscribers[s].pubkey_hash, hash_b64) == 0) {
+                                                        if (g_conn.client_sockets[s] > 0 && g_conn.subscribers[s].type == SUB_TYPE_CLIENT) {
+                                                            if (g_conn.subscribers[s].pubkey_hash[0] == '\0' || strcmp(g_conn.subscribers[s].pubkey_hash, hash_b64) == 0) {
                                                                 enqueue_message(s, notify_cmd, (size_t)n_len);
                                                             }
                                                         }
@@ -794,8 +794,8 @@ static void process_repl(int i, char *buffer) {
                                 char notify_cmd[64];
                                 int n_len = snprintf(notify_cmd, sizeof(notify_cmd), "REVOKE|%" PRIu64, original_id);
                                 for (int s = 0; s < max_clients; s++) {
-                                    if (client_sockets[s] > 0 && subscribers[s].type == SUB_TYPE_CLIENT) {
-                                        if (subscribers[s].pubkey_hash[0] == '\0' || strcmp(subscribers[s].pubkey_hash, hash_b64) == 0) {
+                                    if (g_conn.client_sockets[s] > 0 && g_conn.subscribers[s].type == SUB_TYPE_CLIENT) {
+                                        if (g_conn.subscribers[s].pubkey_hash[0] == '\0' || strcmp(g_conn.subscribers[s].pubkey_hash, hash_b64) == 0) {
                                             enqueue_message(s, notify_cmd, (size_t)n_len);
                                         }
                                     }
@@ -817,7 +817,7 @@ static void process_repl(int i, char *buffer) {
  * Updated to transfer both active and inactive alerts to ensure MaxID consistency.
  */
 static void process_sync(int i, char *buffer) {
-    Subscriber *sub = &subscribers[i];
+    Subscriber *sub = &g_conn.subscribers[i];
     if (sub->auth_state != AUTH_OK) return;
     uint64_t last_id = strtoull(buffer + 5, NULL, 10);
     /* [FIX] Защита от дублирования SYNC-запросов (Anti-Flood) */
@@ -873,7 +873,7 @@ void send_mgmt_command(int sub_index, const char *cmd_plain) {
  * Features: Silent Auto-discovery, Port Correction, and Continuous Anti-Entropy.
  */
 static void process_mgmt_frame(int sub_index, char *frame) {
-    Subscriber *sub = &subscribers[sub_index];
+    Subscriber *sub = &g_conn.subscribers[sub_index];
     
     char *iv_b64 = strtok(frame, "|");
     char *tag_b64 = strtok(NULL, "|");
@@ -989,7 +989,7 @@ cleanup_dec:
  * EVENT-SOURCING: Creates a new Tombstone Alert in the chain.
  */
 static void process_revoke(int i, char *buffer) {
-    Subscriber *sub = &subscribers[i];
+    Subscriber *sub = &g_conn.subscribers[i];
     char *rest = strdup(buffer + 7);
     if (!rest) return;
     char *id_str     = strtok(rest, "|");
@@ -1058,8 +1058,8 @@ static void process_revoke(int i, char *buffer) {
         char notify_cmd[64];
         int n_len = snprintf(notify_cmd, sizeof(notify_cmd), "REVOKE|%" PRIu64, target_id);
         for (int s = 0; s < max_clients; s++) {
-            if (client_sockets[s] > 0 && subscribers[s].type == SUB_TYPE_CLIENT) {
-                if (subscribers[s].pubkey_hash[0] == '\0' || strcmp(subscribers[s].pubkey_hash, hash_b64) == 0) {
+            if (g_conn.client_sockets[s] > 0 && g_conn.subscribers[s].type == SUB_TYPE_CLIENT) {
+                if (g_conn.subscribers[s].pubkey_hash[0] == '\0' || strcmp(g_conn.subscribers[s].pubkey_hash, hash_b64) == 0) {
                     enqueue_message(s, notify_cmd, (size_t)n_len);
                 }
             }
@@ -1081,7 +1081,7 @@ static void process_revoke(int i, char *buffer) {
  * - While in cooldown — uses dynamic threshold (5–30) to avoid storms.
  */
 static void process_sync_chain(int i, char *buffer) {
-    Subscriber *sub = &subscribers[i];
+    Subscriber *sub = &g_conn.subscribers[i];
     char *rest = strdup(buffer + 11);
     if (!rest) return;
     char *hash_b64   = strtok(rest, "|");
@@ -1153,7 +1153,7 @@ static void process_sync_chain(int i, char *buffer) {
             }
             if (!count_mismatch) {
                 /* Полное совпадение — считаем синхронным */
-                if (subscribers[i].sock == chain_sync_owner_fd) {
+                if (g_conn.subscribers[i].sock == chain_sync_owner_fd) {
                     chain_sync_in_progress = false;
                     chain_sync_owner_fd = -1;
                 }
@@ -1185,7 +1185,7 @@ static void process_sync_chain(int i, char *buffer) {
                 }
             }
             if (sent_gap > 0) {
-                if (subscribers[i].sock == chain_sync_owner_fd) {
+                if (g_conn.subscribers[i].sock == chain_sync_owner_fd) {
                     chain_sync_in_progress = false;
                     chain_sync_owner_fd = -1;
                 }
@@ -1236,7 +1236,7 @@ static void process_sync_chain(int i, char *buffer) {
  * FIXED: Combined all conditions into a single if-else-if chain.
  */
 void handle_command(int sub_index, char *buffer) {
-    Subscriber *sub = &subscribers[sub_index];
+    Subscriber *sub = &g_conn.subscribers[sub_index];
 
     /* 0. MGMT DISPATCHER (Layer 2 High Priority) */
     if (strncmp(buffer, "MGMT|", 5) == 0) {

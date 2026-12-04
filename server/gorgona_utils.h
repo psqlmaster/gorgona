@@ -112,8 +112,14 @@ typedef struct {
 } StorageCtx;
 
 extern StorageCtx g_storage;
-extern int client_sockets[MAX_CLIENTS];
-extern Subscriber subscribers[MAX_CLIENTS];
+/* Connection state: sockets and their subscriber records.
+ * Indexed by slot number; the free-list in a later phase keeps the layout. */
+typedef struct {
+    int client_sockets[MAX_CLIENTS];
+    Subscriber subscribers[MAX_CLIENTS];
+} ConnCtx;
+
+extern ConnCtx g_conn;
 extern int max_clients;
 extern size_t max_log_size;
 extern char log_level[32];

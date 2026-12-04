@@ -37,8 +37,6 @@ extern int max_clients;
 extern int port;
 extern size_t max_message_size;
 extern char log_level[32];
-extern int client_sockets[];
-extern Subscriber subscribers[];
 extern int vacuum_check_interval;
 extern int vacuum_threshold;
 extern int use_disk_db;
@@ -73,17 +71,17 @@ static void set_tcp_keepalive(int fd) {
  * Completely clear the client/peer state upon disconnection. 
  */
 void cleanup_subscriber(int index) {
-    int sd = client_sockets[index];
+    int sd = g_conn.client_sockets[index];
     if (sd <= 0) return;
-    log_event("DEBUG", sd, subscribers[index].ip_address, subscribers[index].port,
+    log_event("DEBUG", sd, g_conn.subscribers[index].ip_address, g_conn.subscribers[index].port,
               "cleanup_subscriber: type=%d auth=%d",
-              subscribers[index].type, subscribers[index].auth_state);
+              g_conn.subscribers[index].type, g_conn.subscribers[index].auth_state);
     /* если оффлайн ушел пир, с которым шел синк > снимаем блокировку! */
     if (sd == chain_sync_owner_fd) {
         chain_sync_in_progress = false;
         chain_sync_owner_fd = -1;
     }
-    Subscriber *sub = &subscribers[index];
+    Subscriber *sub = &g_conn.subscribers[index];
     /* We synchronize the port before the structure is used */
     if (sub->node_ptr && sub->node_ptr->port > 0) {
         sub->port = sub->node_ptr->port;
@@ -92,7 +90,7 @@ void cleanup_subscriber(int index) {
      * Identify the peer IP before clearing metadata.
      */
     char disconnected_ip[64];
-    strncpy(disconnected_ip, subscribers[index].ip_address, sizeof(disconnected_ip) - 1);
+    strncpy(disconnected_ip, g_conn.subscribers[index].ip_address, sizeof(disconnected_ip) - 1);
 
     /* If it was an outgoing party, mark it as inactive in the global list */
     for (int p = 0; p < remote_peer_count; p++) {
@@ -122,19 +120,19 @@ void cleanup_subscriber(int index) {
     }
 
     close(sd);
-    client_sockets[index] = 0;
-    subscribers[index].sock = 0;
-    subscribers[index].type = SUB_TYPE_CLIENT;
-    subscribers[index].auth_state = AUTH_NONE;
-    subscribers[index].last_repl_id = 0;
-    subscribers[index].mode = 0;
-    subscribers[index].pubkey_hash[0] = '\0';
-    subscribers[index].close_after_send = false;
+    g_conn.client_sockets[index] = 0;
+    g_conn.subscribers[index].sock = 0;
+    g_conn.subscribers[index].type = SUB_TYPE_CLIENT;
+    g_conn.subscribers[index].auth_state = AUTH_NONE;
+    g_conn.subscribers[index].last_repl_id = 0;
+    g_conn.subscribers[index].mode = 0;
+    g_conn.subscribers[index].pubkey_hash[0] = '\0';
+    g_conn.subscribers[index].close_after_send = false;
     
     free_out_queue(index);
-    if (subscribers[index].in_buffer) free(subscribers[index].in_buffer);
-    subscribers[index].in_buffer = NULL;
-    subscribers[index].in_pos = 0;
+    if (g_conn.subscribers[index].in_buffer) free(g_conn.subscribers[index].in_buffer);
+    g_conn.subscribers[index].in_buffer = NULL;
+    g_conn.subscribers[index].in_pos = 0;
 }
 
 /**
@@ -155,8 +153,8 @@ void enqueue_message(int sub_index, const char *msg, size_t msg_len) {
             strncpy(cmd_hint, msg, sizeof(cmd_hint) - 1);
         }
 
-        log_event("DEBUG", subscribers[sub_index].sock, subscribers[sub_index].ip_address, 
-                  subscribers[sub_index].port, "TX [%s] (%zu bytes payload)", 
+        log_event("DEBUG", g_conn.subscribers[sub_index].sock, g_conn.subscribers[sub_index].ip_address, 
+                  g_conn.subscribers[sub_index].port, "TX [%s] (%zu bytes payload)", 
                   cmd_hint, msg_len);
     }
     /* Allocate one block for everything: 4 bytes for header + N bytes for payload */
@@ -183,11 +181,11 @@ void enqueue_message(int sub_index, const char *msg, size_t msg_len) {
     new_buf->next = NULL;
 
     /* 3. Add this SINGLE atomic packet to the outgoing queue */
-    if (subscribers[sub_index].out_tail) {
-        subscribers[sub_index].out_tail->next = new_buf;
-        subscribers[sub_index].out_tail = new_buf;
+    if (g_conn.subscribers[sub_index].out_tail) {
+        g_conn.subscribers[sub_index].out_tail->next = new_buf;
+        g_conn.subscribers[sub_index].out_tail = new_buf;
     } else {
-        subscribers[sub_index].out_head = subscribers[sub_index].out_tail = new_buf;
+        g_conn.subscribers[sub_index].out_head = g_conn.subscribers[sub_index].out_tail = new_buf;
     }
 }
 
@@ -203,11 +201,11 @@ void enqueue_text_only(int sub_index, const char *msg, size_t msg_len) {
     new_buf->len = msg_len;
     new_buf->pos = 0;
     new_buf->next = NULL;
-    if (subscribers[sub_index].out_tail) {
-        subscribers[sub_index].out_tail->next = new_buf;
-        subscribers[sub_index].out_tail = new_buf;
+    if (g_conn.subscribers[sub_index].out_tail) {
+        g_conn.subscribers[sub_index].out_tail->next = new_buf;
+        g_conn.subscribers[sub_index].out_tail = new_buf;
     } else {
-        subscribers[sub_index].out_head = subscribers[sub_index].out_tail = new_buf;
+        g_conn.subscribers[sub_index].out_head = g_conn.subscribers[sub_index].out_tail = new_buf;
     }
 }
 
@@ -215,8 +213,8 @@ void enqueue_text_only(int sub_index, const char *msg, size_t msg_len) {
  * Handle outgoing data for a specific client.
  */
 void process_out(int sub_index, int sd) {
-    OutBuffer *head = subscribers[sub_index].out_head;
-    Subscriber *sub = &subscribers[sub_index];
+    OutBuffer *head = g_conn.subscribers[sub_index].out_head;
+    Subscriber *sub = &g_conn.subscribers[sub_index];
 
     while (head) {
         ssize_t sent = send(sd, head->data + head->pos, head->len - head->pos, 0);
@@ -224,11 +222,11 @@ void process_out(int sub_index, int sd) {
             head->pos += sent;
             if (head->pos == head->len) {
                 OutBuffer *tmp = head;
-                subscribers[sub_index].out_head = head->next;
-                if (subscribers[sub_index].out_head == NULL) subscribers[sub_index].out_tail = NULL;
+                g_conn.subscribers[sub_index].out_head = head->next;
+                if (g_conn.subscribers[sub_index].out_head == NULL) g_conn.subscribers[sub_index].out_tail = NULL;
                 free(tmp->data);
                 free(tmp);
-                head = subscribers[sub_index].out_head;
+                head = g_conn.subscribers[sub_index].out_head;
             }
         } else if (sent == 0) {
             /* Client closed connection while we were sending */
@@ -247,7 +245,7 @@ void process_out(int sub_index, int sd) {
     }
 
     /* Handle graceful shutdown after sending requested info (like 'info' or 'version') */
-    if (subscribers[sub_index].out_head == NULL && subscribers[sub_index].close_after_send) {
+    if (g_conn.subscribers[sub_index].out_head == NULL && g_conn.subscribers[sub_index].close_after_send) {
         if (sub->node_ptr && sub->node_ptr->port > 0) {
             sub->port = sub->node_ptr->port;
         }
@@ -259,19 +257,19 @@ void process_out(int sub_index, int sd) {
 }
 
 int has_pending_data(int sub_index) {
-    return subscribers[sub_index].out_head != NULL || subscribers[sub_index].close_after_send;
+    return g_conn.subscribers[sub_index].out_head != NULL || g_conn.subscribers[sub_index].close_after_send;
 }
 
 void free_out_queue(int sub_index) {
-    OutBuffer *current = subscribers[sub_index].out_head;
+    OutBuffer *current = g_conn.subscribers[sub_index].out_head;
     while (current) {
         OutBuffer *tmp = current;
         current = current->next;
         free(tmp->data);
         free(tmp);
     }
-    subscribers[sub_index].out_head = NULL;
-    subscribers[sub_index].out_tail = NULL;
+    g_conn.subscribers[sub_index].out_head = NULL;
+    g_conn.subscribers[sub_index].out_tail = NULL;
 }
 
 void try_connect_peers() {
@@ -291,9 +289,9 @@ void try_connect_peers() {
     /* Сколько уже живых AUTHENTICATED пиров */
     int auth_count = 0;
     for (int i = 0; i < max_clients; i++) {
-        if (client_sockets[i] > 0 &&
-            subscribers[i].type == SUB_TYPE_PEER &&
-            subscribers[i].auth_state == AUTH_OK) {
+        if (g_conn.client_sockets[i] > 0 &&
+            g_conn.subscribers[i].type == SUB_TYPE_PEER &&
+            g_conn.subscribers[i].auth_state == AUTH_OK) {
             auth_count++;
         }
     }
@@ -305,9 +303,9 @@ void try_connect_peers() {
         if (node->status == PEER_STATUS_HANDSHAKE) {
             bool has_socket = false;
             for (int i = 0; i < max_clients; i++) {
-                if (client_sockets[i] > 0 &&
-                    subscribers[i].type == SUB_TYPE_PEER &&
-                    subscribers[i].node_ptr == node) {
+                if (g_conn.client_sockets[i] > 0 &&
+                    g_conn.subscribers[i].type == SUB_TYPE_PEER &&
+                    g_conn.subscribers[i].node_ptr == node) {
                     has_socket = true;
                     break;
                 }
@@ -363,16 +361,16 @@ void try_connect_peers() {
             /* Проверка на уже существующее соединение к этому IP */
             bool already_linked = false;
             for (int i = 0; i < max_clients; i++) {
-                if (client_sockets[i] > 0 &&
-                    subscribers[i].type == SUB_TYPE_PEER &&
-                    strcmp(subscribers[i].ip_address, resolved_ip) == 0) {
+                if (g_conn.client_sockets[i] > 0 &&
+                    g_conn.subscribers[i].type == SUB_TYPE_PEER &&
+                    strcmp(g_conn.subscribers[i].ip_address, resolved_ip) == 0) {
                     already_linked = true;
                     if (node->is_seed &&
-                        (subscribers[i].node_ptr == NULL ||
-                         !subscribers[i].node_ptr->is_seed)) {
-                        subscribers[i].node_ptr = node;
+                        (g_conn.subscribers[i].node_ptr == NULL ||
+                         !g_conn.subscribers[i].node_ptr->is_seed)) {
+                        g_conn.subscribers[i].node_ptr = node;
                     }
-                    if (subscribers[i].auth_state == AUTH_OK) {
+                    if (g_conn.subscribers[i].auth_state == AUTH_OK) {
                         node->status = PEER_STATUS_AUTHENTICATED;
                     }
                     break;
@@ -386,9 +384,9 @@ void try_connect_peers() {
             /* Регистрируем новый исходящий сокет */
             int i;
             for (i = 0; i < max_clients; i++) {
-                if (client_sockets[i] == 0) {
-                    client_sockets[i] = sd;
-                    Subscriber *sub = &subscribers[i];
+                if (g_conn.client_sockets[i] == 0) {
+                    g_conn.client_sockets[i] = sd;
+                    Subscriber *sub = &g_conn.subscribers[i];
                     sub->sock = sd;
                     strncpy(sub->ip_address, resolved_ip, sizeof(sub->ip_address) - 1);
                     sub->port = node->port;
@@ -478,9 +476,9 @@ void run_server(int server_fd) {
             if (mc_tmp < max_clients) {
                 /* Slots beyond the new limit are no longer serviced — close them cleanly */
                 for (int i = mc_tmp; i < max_clients; i++) {
-                    if (client_sockets[i] > 0) {
-                        log_event("INFO", client_sockets[i],
-                                  subscribers[i].ip_address, subscribers[i].port,
+                    if (g_conn.client_sockets[i] > 0) {
+                        log_event("INFO", g_conn.client_sockets[i],
+                                  g_conn.subscribers[i].ip_address, g_conn.subscribers[i].port,
                                   "Closing connection due to max_clients decrease (%d -> %d)",
                                   old_max_clients, mc_tmp);
                         cleanup_subscriber(i);
@@ -566,9 +564,9 @@ void run_server(int server_fd) {
         FD_SET(server_fd, &readfds);
         max_sd = server_fd;
         for (int i = 0; i < max_clients; i++) {
-            sd = client_sockets[i];
+            sd = g_conn.client_sockets[i];
             if (sd > 0) {
-                if (!subscribers[i].close_after_send) {
+                if (!g_conn.subscribers[i].close_after_send) {
                     FD_SET(sd, &readfds);
                 }
                 if (has_pending_data(i)) {
@@ -651,43 +649,43 @@ void run_server(int server_fd) {
 
             int i;
             for (i = 0; i < max_clients; i++) {
-                if (client_sockets[i] == 0) {
-                    client_sockets[i] = new_socket;
-                    subscribers[i].sock = new_socket;
+                if (g_conn.client_sockets[i] == 0) {
+                    g_conn.client_sockets[i] = new_socket;
+                    g_conn.subscribers[i].sock = new_socket;
                     
-                    inet_ntop(AF_INET, &address.sin_addr, subscribers[i].ip_address, INET_ADDRSTRLEN); 
+                    inet_ntop(AF_INET, &address.sin_addr, g_conn.subscribers[i].ip_address, INET_ADDRSTRLEN); 
 
                     /* [NODE LINKING & PORT AUTO-CORRECTION] 
                      * We bind a pointer to the mesh node and take the logical port 
                      */
                     int display_port = ntohs(address.sin_port);
-                    subscribers[i].node_ptr = NULL; 
+                    g_conn.subscribers[i].node_ptr = NULL; 
                     
                     for (int n = 0; n < cluster_node_count; n++) {
-                        if (mesh_addr_compare(&cluster_nodes[n], subscribers[i].ip_address)) { 
-                            subscribers[i].node_ptr = &cluster_nodes[n]; /* Link the subscriber to the mesh node for future reference */
+                        if (mesh_addr_compare(&cluster_nodes[n], g_conn.subscribers[i].ip_address)) { 
+                            g_conn.subscribers[i].node_ptr = &cluster_nodes[n]; /* Link the subscriber to the mesh node for future reference */
                             if (cluster_nodes[n].port > 0) {
                                 display_port = cluster_nodes[n].port;
                             }
                             break;
                         }
                     }
-                    subscribers[i].port = display_port;
-                    subscribers[i].connect_time = time(NULL);
-                    subscribers[i].out_head = NULL;
-                    subscribers[i].out_tail = NULL;
-                    subscribers[i].read_state = READ_LEN;
-                    subscribers[i].expected_msg_len = 0;
-                    subscribers[i].in_buffer = NULL;
-                    subscribers[i].in_pos = 0;
-                    subscribers[i].mode = 0;
-                    subscribers[i].type = SUB_TYPE_CLIENT; 
-                    subscribers[i].auth_state = AUTH_NONE;
-                    subscribers[i].last_repl_id = 0;
-                    subscribers[i].pubkey_hash[0] = '\0';
-                    subscribers[i].close_after_send = false;
+                    g_conn.subscribers[i].port = display_port;
+                    g_conn.subscribers[i].connect_time = time(NULL);
+                    g_conn.subscribers[i].out_head = NULL;
+                    g_conn.subscribers[i].out_tail = NULL;
+                    g_conn.subscribers[i].read_state = READ_LEN;
+                    g_conn.subscribers[i].expected_msg_len = 0;
+                    g_conn.subscribers[i].in_buffer = NULL;
+                    g_conn.subscribers[i].in_pos = 0;
+                    g_conn.subscribers[i].mode = 0;
+                    g_conn.subscribers[i].type = SUB_TYPE_CLIENT; 
+                    g_conn.subscribers[i].auth_state = AUTH_NONE;
+                    g_conn.subscribers[i].last_repl_id = 0;
+                    g_conn.subscribers[i].pubkey_hash[0] = '\0';
+                    g_conn.subscribers[i].close_after_send = false;
 
-                    log_event("DEBUG", new_socket, subscribers[i].ip_address, subscribers[i].port, "New connection");
+                    log_event("DEBUG", new_socket, g_conn.subscribers[i].ip_address, g_conn.subscribers[i].port, "New connection");
                     break;
                 }
             }
@@ -702,7 +700,7 @@ void run_server(int server_fd) {
 
         /* Process client activity inside the main loop */
         for (int i = 0; i < max_clients; i++) {
-            sd = client_sockets[i];
+            sd = g_conn.client_sockets[i];
             if (sd <= 0) continue;
 
             if (FD_ISSET(sd, &writefds)) {
@@ -710,10 +708,10 @@ void run_server(int server_fd) {
             }
 
             /* Check if the socket was closed during process_out */
-            if (client_sockets[i] <= 0) continue; 
+            if (g_conn.client_sockets[i] <= 0) continue; 
 
             if (FD_ISSET(sd, &readfds)) {
-                Subscriber *sub = &subscribers[i];
+                Subscriber *sub = &g_conn.subscribers[i];
                 valread = 0;
 
                 /* STATE: Waiting for message length or text command */
@@ -751,8 +749,8 @@ void run_server(int server_fd) {
                                 /* 1. Close the listener and ALL other client sockets to prevent resource leaks */
                                 if (server_fd > 0) close(server_fd); 
                                 for (int j = 0; j < max_clients; j++) {
-                                    if (client_sockets[j] > 0 && client_sockets[j] != sd) {
-                                        close(client_sockets[j]);
+                                    if (g_conn.client_sockets[j] > 0 && g_conn.client_sockets[j] != sd) {
+                                        close(g_conn.client_sockets[j]);
                                     }
                                 }
                                 /* 2. FIX: Correct fcntl logic to restore blocking mode */
@@ -770,7 +768,7 @@ void run_server(int server_fd) {
                                 /* --- PARENT PROCESS --- */
                                 /* Close our reference to this socket as it's now handled by the child */
                                 close(sd);
-                                client_sockets[i] = 0;
+                                g_conn.client_sockets[i] = 0;
                                 if (sub->in_buffer) {
                                     free(sub->in_buffer);
                                     sub->in_buffer = NULL;
@@ -976,9 +974,9 @@ void run_server(int server_fd) {
                                             int active_clients = 0;
                                             int authenticated_peers = 0;
                                             for (int j = 0; j < max_clients; j++) {
-                                                if (client_sockets[j] > 0) {
-                                                    if (subscribers[j].auth_state == AUTH_OK) {
-                                                        if (subscribers[j].type == SUB_TYPE_PEER) authenticated_peers++;
+                                                if (g_conn.client_sockets[j] > 0) {
+                                                    if (g_conn.subscribers[j].auth_state == AUTH_OK) {
+                                                        if (g_conn.subscribers[j].type == SUB_TYPE_PEER) authenticated_peers++;
                                                         else active_clients++;
                                                     }
                                                 }
@@ -1179,9 +1177,9 @@ void run_server(int server_fd) {
                                             chain_sync_in_progress = false;
                                             chain_sync_owner_fd = -1;
                                             for (int p = 0; p < max_clients; p++) {
-                                                if (client_sockets[p] > 0 && 
-                                                    subscribers[p].type == SUB_TYPE_PEER && 
-                                                    subscribers[p].auth_state == AUTH_OK) {
+                                                if (g_conn.client_sockets[p] > 0 && 
+                                                    g_conn.subscribers[p].type == SUB_TYPE_PEER && 
+                                                    g_conn.subscribers[p].auth_state == AUTH_OK) {
                                                     mesh_request_chain_sync(p);
                                                     triggered++;
                                                 }
