@@ -41,6 +41,8 @@ static int g_max_alerts = 50;       /* must match server config for peer auth */
 static int g_max_ttl = 86400;
 static const char *g_journal = "journal.txt";
 static int g_hold_sec = 5;
+static int g_check_order = 0;       /* parse ACK ids, count order inversions */
+static int g_single_key = 0;        /* pin every frame to one key (one shard) */
 static int g_refresh_ts = 0;        /* rewrite timestamps on replay */
 
 typedef struct { char **keys; int n; } keyset_t;   /* full paths to .pub */
@@ -146,6 +148,8 @@ static void load_keys(void) {
 typedef struct {
     int id;
     long done;
+    long pairs;      /* consecutive ACK pairs compared */
+    long inversions; /* pairs where the later ACK carries a smaller id */
 } worker_t;
 
 static void *send_worker(void *arg) {
@@ -158,8 +162,10 @@ static void *send_worker(void *arg) {
     char plain[128];
 
     for (long i = 0; i < g_count; i++) {
-        int kidx = g_shuffle ? (int)(xorshift64() % (uint64_t)g_keyset.n)
-                             : (int)((w->id * (long)g_count + i) % g_keyset.n);
+        int kidx;
+        if (g_check_order && g_single_key) kidx = 0;
+        else if (g_shuffle) kidx = (int)(xorshift64() % (uint64_t)g_keyset.n);
+        else kidx = (int)((w->id * (long)g_count + i) % g_keyset.n);
         snprintf(plain, sizeof plain, "bench-%d-%ld", w->id, i);
 
         unsigned char *enc, *key, *iv, *tag; size_t el, kl, il, tl;
@@ -190,9 +196,18 @@ static void *send_worker(void *arg) {
 
         /* Drain server ACKs once per batch so the socket never wedges. */
         if (w->done % g_batch == 0) {
+            unsigned long long prev = 0;
+            int have_prev = 0;
             for (int b = 0; b < g_batch; b++) {
                 char *ack = read_frame(s, 15);
                 if (!ack) { w->done = -w->done; break; }
+                if (g_check_order) {
+                    unsigned long long id;
+                    if (sscanf(ack, "Alert ID: %llu", &id) == 1) {
+                        if (have_prev) { w->pairs++; if (id < prev) w->inversions++; }
+                        prev = id; have_prev = 1;
+                    }
+                }
                 free(ack);
             }
             if (w->done < 0) break;
@@ -218,12 +233,19 @@ static int mode_send(void) {
         ws[i].id = i;
         pthread_create(&t[i], NULL, send_worker, &ws[i]);
     }
-    long total = 0;
-    for (int i = 0; i < g_workers; i++) { pthread_join(t[i], NULL); if (ws[i].done > 0) total += ws[i].done; }
+    long total = 0, pairs = 0, invs = 0;
+    for (int i = 0; i < g_workers; i++) {
+        pthread_join(t[i], NULL);
+        if (ws[i].done > 0) total += ws[i].done;
+        pairs += ws[i].pairs; invs += ws[i].inversions;
+    }
     struct timeval tv1; gettimeofday(&tv1, 0);
     double dt = (tv1.tv_sec - tv0.tv_sec) + (tv1.tv_usec - tv0.tv_usec) / 1e6;
     printf("send: %ld frames in %.2fs = %.0f msg/s (%d workers)\n",
            total, dt, dt > 0 ? total / dt : 0.0, g_workers);
+    if (g_check_order)
+        printf("ack-order%s: %ld inversions / %ld pairs\n",
+               g_single_key ? " (single-key)" : " (multi-key)", invs, pairs);
     return 0;
 }
 
@@ -368,6 +390,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--max-alerts")) { NEXT("--max-alerts"); g_max_alerts = atoi(argv[i]); }
         else if (!strcmp(argv[i], "--max-ttl")) { NEXT("--max-ttl"); g_max_ttl = atoi(argv[i]); }
         else if (!strcmp(argv[i], "--refresh-ts")) { g_refresh_ts = 1; }
+        else if (!strcmp(argv[i], "--check-ack-order")) { g_check_order = 1; }
+        else if (!strcmp(argv[i], "--single-key")) { g_single_key = 1; }
         else if (!strcmp(argv[i], "--hold")) { NEXT("--hold"); g_hold_sec = atoi(argv[i]); }
         else { fprintf(stderr, "unknown arg %s\n", argv[i]); return 2; }
     }
