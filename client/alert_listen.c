@@ -1003,6 +1003,10 @@ int listen_alerts(int argc, char *argv[], int verbose, int execute, int daemon_e
             int connection_ok = 1;
             int messages_received = 0;
             int received_any_message = 0;
+            /* Incremental frame reader: never waits for a whole big frame,
+             * so small frames behind it stay unblocked */
+            unsigned char *rbuf = NULL;
+            size_t rcap = 0, rpos = 0, frame_need = 0;
             struct timeval start_time; 
             gettimeofday(&start_time, NULL);
 
@@ -1047,47 +1051,67 @@ int listen_alerts(int argc, char *argv[], int verbose, int execute, int daemon_e
                 }
 
                 consecutive_failures = 0; 
-                uint32_t resp_len_net;
-                ssize_t valread = recv(sock, &resp_len_net, 4, MSG_WAITALL);
-                if (valread <= 0) {
-                    if (valread == 0) {
+
+                /* Refill: one read per wakeup, blocking recv returns partial data */
+                if (rcap - rpos < 65536) {
+                    size_t ncap = rcap ? rcap * 2 : 131072;
+                    while (ncap - rpos < 65536) ncap *= 2;
+                    unsigned char *nb = realloc(rbuf, ncap);
+                    if (!nb) { connection_ok = 0; break; }
+                    rbuf = nb; rcap = ncap;
+                }
+                ssize_t nread = recv(sock, rbuf + rpos, rcap - rpos, 0);
+                if (nread <= 0) {
+                    if (nread == 0) {
                         /* The server simply closed the socket—this is NORMAL for LAST/SINGLE */
                         if (strcmp(mode, "last") != 0 && strcmp(mode, "single") != 0) {
                             peer_manager_mark_bad(current_ip);
                         }
                     } else {
-                        /* This is a real socket error */
                         peer_manager_mark_bad(current_ip);
                     }
                     connection_ok = 0; 
                     break;
                 }
+                rpos += (size_t)nread;
 
-                size_t resp_len = ntohl(resp_len_net);
-                if (resp_len == 0 || resp_len > 50 * 1024 * 1024) { connection_ok = 0; break; }
-
-                char *resp_buffer = malloc(resp_len + 1);
-                if (!resp_buffer) { connection_ok = 0; break; }
-
-                if (recv(sock, resp_buffer, resp_len, MSG_WAITALL) != (ssize_t)resp_len) {
-                    free(resp_buffer); connection_ok = 0; break;
-                }
-                resp_buffer[resp_len] = '\0';
-
-                parse_response(sock, resp_buffer, current_pubkey_hash, verbose, execute, &config, daemon_exec_flag); 
-
-                if (strncmp(resp_buffer, "ALERT|", 6) == 0) {
-                    received_any_message = 1;
-                    any_key_success = true;
-                    if (strcmp(mode, "last") == 0) {
-                        messages_received++;
-                        if (messages_received >= count) { free(resp_buffer); connection_ok = 0; break; }
+                /* Extract every complete frame sitting in the buffer */
+                while (connection_ok) {
+                    if (frame_need == 0) {
+                        if (rpos < 4) break;
+                        uint32_t flen_net;
+                        memcpy(&flen_net, rbuf, 4);
+                        size_t flen = ntohl(flen_net);
+                        if (flen == 0 || flen > 50u * 1024 * 1024) { connection_ok = 0; break; }
+                        frame_need = flen + 4;
                     }
+                    if (rpos < frame_need) break;
+
+                    size_t plen = frame_need - 4;
+                    char *resp_buffer = malloc(plen + 1);
+                    if (!resp_buffer) { connection_ok = 0; break; }
+                    memcpy(resp_buffer, rbuf + 4, plen);
+                    resp_buffer[plen] = '\0';
+                    memmove(rbuf, rbuf + frame_need, rpos - frame_need);
+                    rpos -= frame_need;
+                    frame_need = 0;
+
+                    parse_response(sock, resp_buffer, current_pubkey_hash, verbose, execute, &config, daemon_exec_flag); 
+
+                    if (strncmp(resp_buffer, "ALERT|", 6) == 0) {
+                        received_any_message = 1;
+                        any_key_success = true;
+                        if (strcmp(mode, "last") == 0) {
+                            messages_received++;
+                            if (messages_received >= count) connection_ok = 0;
+                        }
+                    }
+                    free(resp_buffer);
+                    if (strcmp(mode, "single") == 0) connection_ok = 0;
                 }
-                free(resp_buffer);
-                if (strcmp(mode, "single") == 0) { connection_ok = 0; break; }
             }
             
+            free(rbuf);
             close(sock);
 
             if (strcmp(mode, "last") == 0 && !pubkey_hash_b64 && verbose && !received_any_message) {
