@@ -8,8 +8,13 @@
 #include "events.h"
 #include "gorgona_utils.h"
 #include <pthread.h>
+#ifdef __linux__
 #include <sys/eventfd.h>
 #include <sys/epoll.h>
+#else
+/* BSD: epoll/eventfd reactor primitives provided over kqueue and AF_UNIX. */
+#include "bsd_compat.h"
+#endif
 #include "alert_chaining.h"
 #include "admin_mesh.h" 
 #include "snowflake.h"
