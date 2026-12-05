@@ -105,6 +105,22 @@ char *read_from_stdin(size_t *out_len) {
     return buffer;
 }
 
+/* GORGONA_BENCH=1 emits one machine-readable timing line for test/client
+ * collectors: BENCH|connect|auth|send|ack|total ms,bytes */
+static void bench_emit(const struct timeval *t0, const struct timeval *t1,
+                       const struct timeval *t2, const struct timeval *t3,
+                       const struct timeval *t4, long bytes)
+{
+    if (!getenv("GORGONA_BENCH"))
+        return;
+#define BENCH_MS(a, b) (((b).tv_sec - (a).tv_sec) * 1000.0 + \
+                        ((b).tv_usec - (a).tv_usec) / 1000.0)
+    fprintf(stderr, "BENCH|%.2f|%.2f|%.2f|%.2f|%.2f|%ld\n",
+            BENCH_MS(*t0, *t1), BENCH_MS(*t1, *t2), BENCH_MS(*t2, *t3),
+            BENCH_MS(*t3, *t4), BENCH_MS(*t0, *t4), bytes);
+#undef BENCH_MS
+}
+
 /**
  * Primary function to encrypt and transmit an alert to the Mesh.
  */
@@ -315,6 +331,8 @@ int send_alert(int argc, char *argv[], int verbose_flag) {
         log_event("DEBUG", -1, NULL, 0, "Total Net Time:   %.2f ms", diff_total);
     }
 
+    bench_emit(&tv_start, &tv_conn, &tv_auth, &tv_send, &tv_ack, total_len);
+
     close(sock); 
 
 cleanup_all:
@@ -418,6 +436,8 @@ int alert_send_raw(const char *target_pubkey,
              encrypted_b64, encrypted_key_b64, iv_b64, tag_b64);
 
     /* Сеть */
+    struct timeval tv_start, tv_conn, tv_auth, tv_send, tv_ack;
+    gettimeofday(&tv_start, NULL);
     Config config;
     read_config(config_file_path, &config, verbose);
     bool l2_enabled = (config.sync_psk[0] != '\0');
@@ -429,6 +449,7 @@ int alert_send_raw(const char *target_pubkey,
         log_event("ERROR", -1, NULL, 0, "Mesh: All node candidates are unreachable");
         goto cleanup;
     }
+    gettimeofday(&tv_conn, NULL);
 
     char current_ip[INET_ADDRSTRLEN] = "unknown";
     struct sockaddr_in p_addr;
@@ -464,6 +485,7 @@ int alert_send_raw(const char *target_pubkey,
             }
         }
     }
+    gettimeofday(&tv_auth, NULL);
 
     /* Sending */
     signal(SIGPIPE, SIG_IGN);
@@ -487,7 +509,8 @@ int alert_send_raw(const char *target_pubkey,
             break;
         }
         total_sent += sent;
-    }/* ACK */
+    }
+    gettimeofday(&tv_send, NULL);/* ACK */
     if (!aborted) {
         struct timeval tv_to = {10, 0};
         setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv_to, sizeof(tv_to));
@@ -503,6 +526,8 @@ int alert_send_raw(const char *target_pubkey,
                 free(resp_buf);
             }
         }
+        gettimeofday(&tv_ack, NULL);
+        bench_emit(&tv_start, &tv_conn, &tv_auth, &tv_send, &tv_ack, total_len);
         result = 0;   /* успех */
     } else {
         peer_manager_mark_bad(current_ip);
