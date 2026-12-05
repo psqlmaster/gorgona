@@ -2,7 +2,8 @@
 
 Модули для измерения и регрессии производительности клиента (gorgona CLI) против
 epoll+shard сервера gorgonad 3.5.9+. Контекст и план: журнал client/promts в рабочем
-дереве (не в git), критерии фазы 0 там же.
+дереве (не в git): client/promts/HANDOFF_phase0.md - точка входа, полный план
+и журнал в client/promts/client_perf_epoll_sharding.md.
 
 Содержимое (по мере реализации фазы 0):
 - client_bench.sh - матрица прогонов `gorgona send` с GORGONA_BENCH=1, p50/p95/p99 по фазам connect/auth/send/ack на awk.
