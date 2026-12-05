@@ -12,6 +12,7 @@
 #include <string.h>
 #include <getopt.h>
 #include <unistd.h>
+#include <signal.h>
 #include <stdlib.h>
 #include "alert_send.h"
 
@@ -298,6 +299,9 @@ void print_help(const char *program_name)
 int main(int argc, char *argv[]) {
     int opt;
     char config_path[512] = DEFAULT_CONFIG_FILE;
+
+    /* One write to a dropped connection must return EPIPE, never kill us */
+    signal(SIGPIPE, SIG_IGN);
 
     /* Define long options for getopt_long */
     static struct option long_options[] = {
