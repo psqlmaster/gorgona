@@ -123,16 +123,6 @@ char* sanitize_and_concat(const char *script, const char *args) {
     return result;
 }
 
-/* Converts time_t to UTC string (buffer provided externally) */
-void time_to_utc_string(time_t t, char *buf, size_t bufsize) {
-    struct tm *tm = gmtime(&t);
-    if (!tm) {
-        snprintf(buf, bufsize, "(invalid time)");
-        return;
-    }
-    strftime(buf, bufsize, "%Y-%m-%d %H:%M:%S", tm);
-}
-
 /* Checks for private key for pubkey_hash_b64 */
 int has_private_key(const char *pubkey_hash_b64, int verbose) {
     char priv_file[PATH_MAX];
