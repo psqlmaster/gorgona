@@ -598,6 +598,17 @@ static int add_alert_impl(const unsigned char *pubkey_hash, time_t unlock_at, ti
         return -1;
     }
 
+    /* Replicated inserts may exceed the initial capacity up to the soft
+     * limit; grow the array so the insertion shift stays in bounds. */
+    if (rec->count + 1 > rec->capacity) {
+        int new_cap = rec->capacity * 2;
+        if (new_cap < rec->count + 1) new_cap = rec->count + 1;
+        Alert *grown = realloc(rec->alerts, sizeof(Alert) * new_cap);
+        if (!grown) return -3;
+        rec->alerts = grown;
+        rec->capacity = new_cap;
+    }
+
     /* 4. Payload Decoding */
     size_t new_text_len;
     unsigned char *decoded_text = base64_decode(base64_text, &new_text_len);
