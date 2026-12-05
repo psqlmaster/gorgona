@@ -23,6 +23,7 @@ CLIENT_SRC  = ../../client/gorgona.c \
               ../../client/client_history.c \
               ../../client/peer_manager.c \
               ../../client/file_sync.c \
+              ../../client/client_session.c \
               $(COMMON_SRC)
 
 # 3. SERVER_SRC: Corrected paths to point to current architecture

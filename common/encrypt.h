@@ -48,6 +48,13 @@ int compute_raw_pubkey_hash(unsigned char *pub_raw, size_t pub_len, unsigned cha
 /* Verifies the message ID signature using the sent key */
 int verify_id_signature(uint64_t id, unsigned char *pub_raw, size_t pub_len, const char *sig_b64);
 /* Бинарные версии (для файлов и любого raw payload) */
+/* Same as encrypt_message_bin but takes an already loaded public key (caller owns it) */
+int encrypt_message_bin_pkey(const uint8_t *data, size_t data_len,
+                             unsigned char **encrypted, size_t *encrypted_len,
+                             unsigned char **encrypted_key, size_t *encrypted_key_len,
+                             unsigned char **iv, size_t *iv_len,
+                             unsigned char **tag, size_t *tag_len,
+                             EVP_PKEY *pubkey, int verbose);
 int encrypt_message_bin(const uint8_t *data, size_t data_len,
                         unsigned char **encrypted, size_t *encrypted_len,
                         unsigned char **encrypted_key, size_t *encrypted_key_len,

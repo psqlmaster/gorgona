@@ -10,6 +10,7 @@
 #include "common.h" 
 #include "admin_mesh.h"
 #include "peer_manager.h"
+#include "client_session.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -67,28 +68,15 @@ void sanitize_b64(char *s) {
     *d = '\0';
 }
 
-ssize_t read_n_bytes(int fd, void *buf, size_t n) {
-    size_t total_read = 0;
-    char *p = buf;
-    while (total_read < n) {
-        ssize_t ret = read(fd, p + total_read, n - total_read);
-        if (ret <= 0) return ret;
-        total_read += ret;
-    }
-    return total_read;
-}
-
 /**
  * Reads input from stdin into a dynamically allocated buffer.
  */
 char *read_from_stdin(size_t *out_len) {
-    size_t capacity = 1024;
-    size_t len = 0;
+    size_t capacity = 65536, len = 0;
     char *buffer = malloc(capacity);
     if (!buffer) return NULL;
 
-    int c;
-    while ((c = getchar()) != EOF) {
+    for (;;) {
         if (len + 1 >= capacity) {
             capacity *= 2;
             char *new_buffer = realloc(buffer, capacity);
@@ -98,27 +86,13 @@ char *read_from_stdin(size_t *out_len) {
             }
             buffer = new_buffer;
         }
-        buffer[len++] = (char)c;
+        size_t n = fread(buffer + len, 1, capacity - len - 1, stdin);
+        len += n;
+        if (n == 0 || feof(stdin)) break;
     }
     buffer[len] = '\0';
     *out_len = len;
     return buffer;
-}
-
-/* GORGONA_BENCH=1 emits one machine-readable timing line for test/client
- * collectors: BENCH|connect|auth|send|ack|total ms,bytes */
-static void bench_emit(const struct timeval *t0, const struct timeval *t1,
-                       const struct timeval *t2, const struct timeval *t3,
-                       const struct timeval *t4, long bytes)
-{
-    if (!getenv("GORGONA_BENCH"))
-        return;
-#define BENCH_MS(a, b) (((b).tv_sec - (a).tv_sec) * 1000.0 + \
-                        ((b).tv_usec - (a).tv_usec) / 1000.0)
-    fprintf(stderr, "BENCH|%.2f|%.2f|%.2f|%.2f|%.2f|%ld\n",
-            BENCH_MS(*t0, *t1), BENCH_MS(*t1, *t2), BENCH_MS(*t2, *t3),
-            BENCH_MS(*t3, *t4), BENCH_MS(*t0, *t4), bytes);
-#undef BENCH_MS
 }
 
 /**
@@ -168,14 +142,17 @@ int send_alert(int argc, char *argv[], int verbose_flag) {
 
     size_t hash_len;
     unsigned char *pubkey_hash = compute_pubkey_hash(pubkey, &hash_len, verbose_flag);
-    EVP_PKEY_free(pubkey);
     char *pubkey_hash_b64 = base64_encode(pubkey_hash, hash_len);
-    free(pubkey_hash);/* Data Encryption (AES-256-GCM) */
+    free(pubkey_hash);/* Data Encryption (AES-256-GCM), reusing the loaded key */
     unsigned char *encrypted = NULL, *encrypted_key = NULL, *iv = NULL, *tag = NULL;
     size_t e_len, k_len, i_len, t_len;
-    if (encrypt_message(message, &encrypted, &e_len, &encrypted_key, &k_len, &iv, &i_len, &tag, &t_len, full_pubkey_file, verbose_flag) != 0) {
+    if (encrypt_message_bin_pkey((const uint8_t *)message, message_len,
+                                 &encrypted, &e_len, &encrypted_key, &k_len,
+                                 &iv, &i_len, &tag, &t_len, pubkey, verbose_flag) != 0) {
+        EVP_PKEY_free(pubkey);
         free(pubkey_hash_b64); free(message); return 1;
     }
+    EVP_PKEY_free(pubkey);
 
     char *encrypted_b64 = base64_encode(encrypted, e_len);
     char *encrypted_key_b64 = base64_encode(encrypted_key, k_len);
@@ -217,121 +194,29 @@ int send_alert(int argc, char *argv[], int verbose_flag) {
              pubkey_hash_b64, (long)unlock_at, (long)expire_at, 
              encrypted_b64, encrypted_key_b64, iv_b64, tag_b64);
 
-    struct timeval tv_start, tv_conn, tv_auth, tv_send, tv_ack;
-    gettimeofday(&tv_start, NULL);/* MESH-AWARE CONNECTION */
-    peer_manager_load_cache(&config);
-    int sock = peer_manager_get_best_connection();
-    gettimeofday(&tv_conn, NULL);
+    SessionTimers tm;
+    char current_ip[INET_ADDRSTRLEN] = "unknown";
+    int sock = session_open(&config, current_ip, sizeof(current_ip), &tm);
 
     if (sock < 0) {
         log_event("ERROR", -1, NULL, 0, "Mesh: All node candidates are unreachable");
         goto cleanup_all;
     }
 
-    char current_ip[INET_ADDRSTRLEN] = "unknown";
-    struct sockaddr_in p_addr; 
-    socklen_t p_l = sizeof(p_addr);
-    if (getpeername(sock, (struct sockaddr *)&p_addr, &p_l) == 0) {
-        inet_ntop(AF_INET, &p_addr.sin_addr, current_ip, sizeof(current_ip));
-    }
-    /* MESH LAYER AUTHENTICATION (The L2 Handshake) */
-    if (l2_enabled) {
-        char auth_req[256];
-        /* 
-         * Strict Protocol Update: 
-         * Sending 4 fields: [psk | max_alerts(0) | max_ttl(0) | port(0)] 
-         * '0' for alerts/ttl/port identifies this connection as a standard client.
-         */
-        int al = snprintf(auth_req, sizeof(auth_req), "AUTH|%s|0|0|0", config.sync_psk);
-        
-        uint32_t al_net = htonl(al);
-        if (send(sock, &al_net, 4, MSG_NOSIGNAL) != 4 || send(sock, auth_req, al, MSG_NOSIGNAL) != al) {
-            peer_manager_mark_bad(current_ip);
-            close(sock); goto cleanup_all;
-        }
-
-        /* Drain auth response - handle the new AUTH_SUCCESS|alerts|ttl format */
-        uint32_t a_r_l_n;
-        if (read(sock, &a_r_l_n, 4) == 4) {
-            size_t a_r_l = ntohl(a_r_l_n);
-            if (a_r_l < 1024) { 
-                char a_buf[1024]; 
-                ssize_t read_bytes = read(sock, a_buf, a_r_l);
-                if (read_bytes > 0) {
-                    a_buf[read_bytes] = '\0';
-                    log_event(MESH_LOG_LEVEL, -1, NULL, 0, "Mesh: Authentication successful (%s)", a_buf);
-                    /* Safety check: if server rejected PSK */
-                    if (strstr(a_buf, "Error:")) {
-                        log_event("ERROR", -1, NULL, 0, "Auth Error: %s", a_buf);
-                        close(sock); goto cleanup_all;
-                    }
-                }
-            }
-        }
-    }
-    gettimeofday(&tv_auth, NULL);/* DATA TRANSMISSION (CHUNKED) */
-    log_event(MESH_LOG_LEVEL, -1, current_ip, 0, "Transmission: Sending %d bytes", total_len);
-    signal(SIGPIPE, SIG_IGN);
-
-    uint32_t msg_len_net = htonl((uint32_t)total_len);
-    if (send(sock, &msg_len_net, 4, MSG_NOSIGNAL) != 4) {
-        peer_manager_mark_bad(current_ip); close(sock); goto cleanup_all;
-    }
-
-    size_t total_sent = 0;
-    size_t chunk_size = 65536; 
-    bool aborted = false;
-
-    while (total_sent < (size_t)total_len) {
-        size_t to_send = ((size_t)total_len - total_sent > chunk_size) ? chunk_size : ((size_t)total_len - total_sent);
-        ssize_t sent = send(sock, buffer + total_sent, to_send, MSG_NOSIGNAL);
-        
-        if (sent <= 0) { aborted = true; break; }
-        total_sent += sent;
-   }
-    gettimeofday(&tv_send, NULL);/* WAIT FOR SERVER ACKNOWLEDGEMENT */
-    if (!aborted) {
-        struct timeval tv_to = {10, 0};
-        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv_to, sizeof(tv_to));
-        /* The server may push unsolicited L2 gossip (MGMT/PEX) to any
-         * PSK-authenticated client at any moment; such a frame can land
-         * between our SEND and its ACK. Skip gossip, keep waiting for the
-         * real response until the receive timeout expires. */
-        for (;;) {
-            uint32_t resp_len_net;
-            if (read_n_bytes(sock, &resp_len_net, 4) != 4) break;
-            size_t resp_len = ntohl(resp_len_net);
-            if (resp_len == 0 || resp_len >= 2048) break;
-            char *resp_buf = malloc(resp_len + 1);
-            if (!resp_buf) break;
-            if (read(sock, resp_buf, resp_len) != (ssize_t)resp_len) { free(resp_buf); break; }
-            resp_buf[resp_len] = '\0';
-            int is_gossip = strncmp(resp_buf, "MGMT|", 5) == 0;
-            if (!is_gossip) printf("Server Result: %s\n", resp_buf);
-            free(resp_buf);
-            if (!is_gossip) break;
-        }
-    } else {
+    log_event("DEBUG", -1, current_ip, 0, "Transmission: Sending %d bytes", total_len);
+    if (session_send(sock, buffer, (size_t)total_len, &tm)) {
         peer_manager_mark_bad(current_ip);
         log_event("ERROR", -1, current_ip, 0, "Transmission failed or server dropped the connection");
-    }
-    gettimeofday(&tv_ack, NULL);
-
-    if (verbose_flag) {
-        double diff_conn = (tv_conn.tv_sec - tv_start.tv_sec) * 1000.0 + (tv_conn.tv_usec - tv_start.tv_usec) / 1000.0;
-        double diff_auth = (tv_auth.tv_sec - tv_conn.tv_sec) * 1000.0 + (tv_auth.tv_usec - tv_conn.tv_usec) / 1000.0;
-        double diff_send = (tv_send.tv_sec - tv_auth.tv_sec) * 1000.0 + (tv_send.tv_usec - tv_auth.tv_usec) / 1000.0;
-        double diff_ack  = (tv_ack.tv_sec - tv_send.tv_sec) * 1000.0 + (tv_ack.tv_usec - tv_send.tv_usec) / 1000.0;
-        double diff_total = (tv_ack.tv_sec - tv_start.tv_sec) * 1000.0 + (tv_ack.tv_usec - tv_start.tv_usec) / 1000.0;
-        log_event("DEBUG", -1, NULL, 0, "--- Performance Metrics ---");
-        log_event("DEBUG", -1, NULL, 0, "TCP Connection:   %.2f ms", diff_conn);
-        log_event("DEBUG", -1, NULL, 0, "L2 Mesh Auth:     %.2f ms (Wait for AUTH_SUCCESS)", diff_auth);
-        log_event("DEBUG", -1, NULL, 0, "Data Send:        %.2f ms (Raw Payload)", diff_send);
-        log_event("DEBUG", -1, NULL, 0, "Server ACK:       %.2f ms (Wait for Confirmation)", diff_ack);
-        log_event("DEBUG", -1, NULL, 0, "Total Net Time:   %.2f ms", diff_total);
+        close(sock);
+        goto cleanup_all;
     }
 
-    bench_emit(&tv_start, &tv_conn, &tv_auth, &tv_send, &tv_ack, total_len);
+    char *ack = NULL;
+    if (session_wait_ack(sock, &ack, &tm) == 0 && ack) {
+        printf("Server Result: %s\n", ack);
+        free(ack);
+    }
+    bench_emit(&tm, total_len);
 
     close(sock); 
 
@@ -390,8 +275,7 @@ int alert_send_raw(const char *target_pubkey,
     /* Hash the key */
     size_t hash_len;
     unsigned char *pubkey_hash = compute_pubkey_hash(pubkey, &hash_len, verbose);
-    EVP_PKEY_free(pubkey);
-    if (!pubkey_hash) return -1;
+    if (!pubkey_hash) { EVP_PKEY_free(pubkey); return -1; }
 
     pubkey_hash_b64 = base64_encode(pubkey_hash, hash_len);
     free(pubkey_hash);
@@ -400,13 +284,15 @@ int alert_send_raw(const char *target_pubkey,
 
     /* Шифрование */
     size_t e_len, k_len, i_len, t_len;
-    if (encrypt_message_bin(payload, payload_len,
-                            &encrypted, &e_len,
-                            &encrypted_key, &k_len,
-                            &iv, &i_len, &tag, &t_len,
-                            full_pubkey_file, verbose) != 0) {
+    if (encrypt_message_bin_pkey(payload, payload_len,
+                                 &encrypted, &e_len,
+                                 &encrypted_key, &k_len,
+                                 &iv, &i_len, &tag, &t_len,
+                                 pubkey, verbose) != 0) {
+        EVP_PKEY_free(pubkey);
         goto cleanup;
     }
+    EVP_PKEY_free(pubkey);
 
     encrypted_b64     = base64_encode(encrypted, e_len);
     encrypted_key_b64 = base64_encode(encrypted_key, k_len);
@@ -435,104 +321,34 @@ int alert_send_raw(const char *target_pubkey,
              pubkey_hash_b64, (long)unlock_at, (long)expire_at,
              encrypted_b64, encrypted_key_b64, iv_b64, tag_b64);
 
-    /* Сеть */
-    struct timeval tv_start, tv_conn, tv_auth, tv_send, tv_ack;
-    gettimeofday(&tv_start, NULL);
+    /* Network */
     Config config;
     read_config(config_file_path, &config, verbose);
     bool l2_enabled = (config.sync_psk[0] != '\0');
     if (l2_enabled) mesh_init(config.sync_psk);
 
-    peer_manager_load_cache(&config);
-    int sock = peer_manager_get_best_connection();
+    SessionTimers tm;
+    char current_ip[INET_ADDRSTRLEN] = "unknown";
+    int sock = session_open(&config, current_ip, sizeof(current_ip), &tm);
     if (sock < 0) {
         log_event("ERROR", -1, NULL, 0, "Mesh: All node candidates are unreachable");
         goto cleanup;
     }
-    gettimeofday(&tv_conn, NULL);
 
-    char current_ip[INET_ADDRSTRLEN] = "unknown";
-    struct sockaddr_in p_addr;
-    socklen_t p_l = sizeof(p_addr);
-    if (getpeername(sock, (struct sockaddr *)&p_addr, &p_l) == 0) {
-        inet_ntop(AF_INET, &p_addr.sin_addr, current_ip, sizeof(current_ip));
-    }/* L2 AUTH */
-    if (l2_enabled) {
-        char auth_req[256];
-        int al = snprintf(auth_req, sizeof(auth_req), "AUTH|%s|0|0|0", config.sync_psk);
-        uint32_t al_net = htonl(al);
-        if (send(sock, &al_net, 4, MSG_NOSIGNAL) != 4 ||
-            send(sock, auth_req, al, MSG_NOSIGNAL) != al) {
-            peer_manager_mark_bad(current_ip);
-            close(sock);
-            goto cleanup;
-        }
-
-        uint32_t a_r_l_n;
-        if (read(sock, &a_r_l_n, 4) == 4) {
-            size_t a_r_l = ntohl(a_r_l_n);
-            if (a_r_l < 1024) {
-                char a_buf[1024];
-                ssize_t rb = read(sock, a_buf, a_r_l);
-                if (rb > 0) {
-                    a_buf[rb] = '\0';
-                    if (strstr(a_buf, "Error:")) {
-                        log_event("ERROR", -1, NULL, 0, "Auth Error: %s", a_buf);
-                        close(sock);
-                        goto cleanup;
-                    }
-                }
-            }
-        }
-    }
-    gettimeofday(&tv_auth, NULL);
-
-    /* Sending */
-    signal(SIGPIPE, SIG_IGN);
-    uint32_t msg_len_net = htonl((uint32_t)total_len);
-    if (send(sock, &msg_len_net, 4, MSG_NOSIGNAL) != 4) {
+    if (session_send(sock, buffer, (size_t)total_len, &tm)) {
         peer_manager_mark_bad(current_ip);
+        log_event("ERROR", -1, current_ip, 0, "Transmission failed");
         close(sock);
         goto cleanup;
     }
 
-    size_t total_sent = 0;
-    const size_t chunk_size = 65536;
-    bool aborted = false;
-
-    while (total_sent < (size_t)total_len) {
-        size_t to_send = ((size_t)total_len - total_sent > chunk_size)
-                             ? chunk_size : ((size_t)total_len - total_sent);
-        ssize_t sent = send(sock, buffer + total_sent, to_send, MSG_NOSIGNAL);
-        if (sent <= 0) {
-            aborted = true;
-            break;
-        }
-        total_sent += sent;
+    char *ack = NULL;
+    if (session_wait_ack(sock, &ack, &tm) == 0 && ack) {
+        if (verbose) printf("Server Result: %s\n", ack);
+        free(ack);
     }
-    gettimeofday(&tv_send, NULL);/* ACK */
-    if (!aborted) {
-        struct timeval tv_to = {10, 0};
-        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv_to, sizeof(tv_to));
-        uint32_t resp_len_net;
-        if (read_n_bytes(sock, &resp_len_net, 4) == 4) {
-            size_t resp_len = ntohl(resp_len_net);
-            if (resp_len > 0 && resp_len < 2048) {
-                char *resp_buf = malloc(resp_len + 1);
-                if (resp_buf && read(sock, resp_buf, resp_len) == (ssize_t)resp_len) {
-                    resp_buf[resp_len] = '\0';
-                    if (verbose) printf("Server Result: %s\n", resp_buf);
-                }
-                free(resp_buf);
-            }
-        }
-        gettimeofday(&tv_ack, NULL);
-        bench_emit(&tv_start, &tv_conn, &tv_auth, &tv_send, &tv_ack, total_len);
-        result = 0;   /* успех */
-    } else {
-        peer_manager_mark_bad(current_ip);
-        log_event("ERROR", -1, current_ip, 0, "Transmission failed");
-    }
+    bench_emit(&tm, total_len);
+    result = 0;   /* success */
 
     close(sock);
 
@@ -595,8 +411,11 @@ int send_revocation(int argc, char *argv[], int verbose_flag) {
     /* Network initialization */
     Config config;
     read_config(config_file_path, &config, verbose_flag);
-    peer_manager_load_cache(&config);
-    int sock = peer_manager_get_best_connection();
+    if (config.sync_psk[0] != '\0') mesh_init(config.sync_psk);
+
+    SessionTimers tm;
+    char current_ip[INET_ADDRSTRLEN] = "unknown";
+    int sock = session_open(&config, current_ip, sizeof(current_ip), &tm);
     if (sock < 0) { free(pubkey_b64); return 1; }
 
     /* We are forming a complete team (4 fields after REVOKE|) */
@@ -606,19 +425,14 @@ int send_revocation(int argc, char *argv[], int verbose_flag) {
     int cmd_len = snprintf(cmd, cmd_max, "REVOKE|%" PRIu64 "|%s|%s|%s", 
                            alert_id, pubkey_hash_b64, pubkey_b64, sig_b64);
 
-    uint32_t net_len = htonl((uint32_t)cmd_len);
-    send(sock, &net_len, 4, 0);
-    send(sock, cmd, cmd_len, 0);
-
-    /* Server response */
-    uint32_t r_len_n;
-    if (read(sock, &r_len_n, 4) == 4) {
-        uint32_t r_len = ntohl(r_len_n);
-        char *resp = malloc(r_len + 1);
-        read(sock, resp, r_len);
-        resp[r_len] = '\0';
-        printf("Server Result: %s\n", resp);
-        free(resp);
+    if (session_send(sock, cmd, (size_t)cmd_len, &tm) == 0) {
+        char *ack = NULL;
+        if (session_wait_ack(sock, &ack, &tm) == 0 && ack) {
+            printf("Server Result: %s\n", ack);
+            free(ack);
+        }
+    } else {
+        peer_manager_mark_bad(current_ip);
     }
 
     close(sock);

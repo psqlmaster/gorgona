@@ -247,6 +247,7 @@ int decrypt_message(unsigned char *encrypted, size_t encrypted_len,
 /* -------------------------------------------------------------------------
  * Бинарная версия encrypt (без strlen)
  * ------------------------------------------------------------------------- */
+/* Loads the PEM once and delegates; use encrypt_message_bin_pkey to reuse a key */
 int encrypt_message_bin(const uint8_t *data, size_t data_len,
                         unsigned char **encrypted, size_t *encrypted_len,
                         unsigned char **encrypted_key, size_t *encrypted_key_len,
@@ -254,7 +255,33 @@ int encrypt_message_bin(const uint8_t *data, size_t data_len,
                         unsigned char **tag, size_t *tag_len,
                         const char *pubkey_file, int verbose)
 {
-    if (!data || data_len == 0) {
+    FILE *pub_fp = fopen(pubkey_file, "rb");
+    if (!pub_fp) {
+        fprintf(stderr, "[encrypt_bin] cannot open pubkey: %s\n", pubkey_file);
+        return -1;
+    }
+    EVP_PKEY *pubkey = PEM_read_PUBKEY(pub_fp, NULL, NULL, NULL);
+    fclose(pub_fp);
+    if (!pubkey) {
+        fprintf(stderr, "[encrypt_bin] PEM_read_PUBKEY failed\n");
+        ERR_print_errors_fp(stderr);
+        return -1;
+    }
+    int rc = encrypt_message_bin_pkey(data, data_len, encrypted, encrypted_len,
+                                      encrypted_key, encrypted_key_len,
+                                      iv, iv_len, tag, tag_len, pubkey, verbose);
+    EVP_PKEY_free(pubkey);
+    return rc;
+}
+
+int encrypt_message_bin_pkey(const uint8_t *data, size_t data_len,
+                        unsigned char **encrypted, size_t *encrypted_len,
+                        unsigned char **encrypted_key, size_t *encrypted_key_len,
+                        unsigned char **iv, size_t *iv_len,
+                        unsigned char **tag, size_t *tag_len,
+                        EVP_PKEY *pubkey, int verbose)
+{
+    if (!data || data_len == 0 || !pubkey) {
         fprintf(stderr, "[encrypt_bin] invalid input (data=%p, len=%zu)\n", (void*)data, data_len);
         return -1;
     }
@@ -265,26 +292,10 @@ int encrypt_message_bin(const uint8_t *data, size_t data_len,
         return -1;
     }
 
-    FILE *pub_fp = fopen(pubkey_file, "rb");
-    if (!pub_fp) {
-        fprintf(stderr, "[encrypt_bin] cannot open pubkey: %s\n", pubkey_file);
-        EVP_CIPHER_CTX_free(ctx);
-        return -1;
-    }
-    EVP_PKEY *pubkey = PEM_read_PUBKEY(pub_fp, NULL, NULL, NULL);
-    fclose(pub_fp);
-    if (!pubkey) {
-        fprintf(stderr, "[encrypt_bin] PEM_read_PUBKEY failed\n");
-        ERR_print_errors_fp(stderr);
-        EVP_CIPHER_CTX_free(ctx);
-        return -1;
-    }
-
     /* Generate AES key */
     unsigned char aes_key[32];
     if (RAND_bytes(aes_key, sizeof(aes_key)) != 1) {
         fprintf(stderr, "[encrypt_bin] RAND_bytes(AES key) failed\n");
-        EVP_PKEY_free(pubkey);
         EVP_CIPHER_CTX_free(ctx);
         return -1;
     }
@@ -298,7 +309,6 @@ int encrypt_message_bin(const uint8_t *data, size_t data_len,
         fprintf(stderr, "[encrypt_bin] RSA-OAEP init failed\n");
         ERR_print_errors_fp(stderr);
         EVP_PKEY_CTX_free(pctx);
-        EVP_PKEY_free(pubkey);
         EVP_CIPHER_CTX_free(ctx);
         return -1;
     }
@@ -308,7 +318,6 @@ int encrypt_message_bin(const uint8_t *data, size_t data_len,
         fprintf(stderr, "[encrypt_bin] EVP_PKEY_encrypt (size query) failed\n");
         ERR_print_errors_fp(stderr);
         EVP_PKEY_CTX_free(pctx);
-        EVP_PKEY_free(pubkey);
         EVP_CIPHER_CTX_free(ctx);
         return -1;
     }
@@ -317,7 +326,6 @@ int encrypt_message_bin(const uint8_t *data, size_t data_len,
     if (!*encrypted_key) {
         fprintf(stderr, "[encrypt_bin] malloc(encrypted_key) failed\n");
         EVP_PKEY_CTX_free(pctx);
-        EVP_PKEY_free(pubkey);
         EVP_CIPHER_CTX_free(ctx);
         return -1;
     }
@@ -328,13 +336,11 @@ int encrypt_message_bin(const uint8_t *data, size_t data_len,
         ERR_print_errors_fp(stderr);
         free(*encrypted_key);
         EVP_PKEY_CTX_free(pctx);
-        EVP_PKEY_free(pubkey);
         EVP_CIPHER_CTX_free(ctx);
         return -1;
     }
 
     EVP_PKEY_CTX_free(pctx);
-    EVP_PKEY_free(pubkey);
 
     /* IV */
     *iv_len = 12;

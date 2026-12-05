@@ -48,6 +48,7 @@ CLIENT_SRC := $(ROOT_DIR)/client/gorgona.c \
               $(ROOT_DIR)/client/client_history.c \
               $(ROOT_DIR)/client/peer_manager.c \
               $(ROOT_DIR)/client/file_sync.c \
+              $(ROOT_DIR)/client/client_session.c \
               $(COMMON_SRC)
 
 SERVER_SRC := $(ROOT_DIR)/server/gorgonad.c \
