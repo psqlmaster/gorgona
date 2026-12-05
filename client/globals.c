@@ -10,7 +10,7 @@ Copyright (c) 2025, Alexander Shcheglov
 #include <unistd.h>
 
 int verbose = 0;
-int sync_interval = 30;
+int sync_interval = 30;   /* L2 peer-expiry base, used by common/admin_mesh */
 int execute = 0;
 int daemon_exec_flag = 0;
 char client_log_level[32] = "error";
