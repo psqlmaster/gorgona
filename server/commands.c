@@ -399,6 +399,7 @@ static void process_send(int i, char *buffer) {
             char nudge[64];
             snprintf(nudge, sizeof(nudge), "MAXID_NUDGE|%" PRIu64, my_new_max);
             
+            srv_enter();
             for (int p = 0; p < max_clients; p++) {
                 if (g_conn.client_sockets[p] > 0 && 
                     g_conn.subscribers[p].type == SUB_TYPE_PEER && 
@@ -407,6 +408,7 @@ static void process_send(int i, char *buffer) {
                     send_mgmt_command(p, nudge);
                 }
             }
+            srv_leave();
         }
     } else if (res == -1) {
         char *err = "Error: Stale alert (unlock_at time is too old)";
@@ -1332,6 +1334,7 @@ void handle_command(int sub_index, char *buffer) {
     else if (strncmp(buffer, "AUTH|", 5) == 0) {
         process_auth(sub_index, buffer);
         if (sub->auth_state == AUTH_OK && sub->type == SUB_TYPE_PEER) {
+            srv_enter();
             for (int n = 0; n < cluster_node_count; n++) {
                 if (mesh_addr_compare(&cluster_nodes[n], sub->ip_address)) {
                     cluster_nodes[n].status = PEER_STATUS_AUTHENTICATED;
@@ -1339,6 +1342,7 @@ void handle_command(int sub_index, char *buffer) {
                     break;
                 }
             }
+            srv_leave();
         }
     }
     else if (strncmp(buffer, "SEND|", 5) == 0) {

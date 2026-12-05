@@ -9,6 +9,7 @@
 #include "xxhash.h"
 #include "config.h"
 #include "gorgona_utils.h"
+#include <pthread.h>
 #include "alert_db.h"
 #include "snowflake.h"
 #include "admin_mesh.h"
@@ -234,6 +235,10 @@ void log_event(const char *level, int fd, const char *ip, int port, const char *
             write_to_file = true;
         }
     }
+    /* Serialize logging across conn and core threads */
+    static pthread_mutex_t log_lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&log_lock);
+
     /* Запись в файл */
     if (log_file && write_to_file) {
         rotate_log();
@@ -255,6 +260,7 @@ void log_event(const char *level, int fd, const char *ip, int port, const char *
         printf("\n");
         fflush(stdout);
     }
+    pthread_mutex_unlock(&log_lock);
 } 
 
 /* 
@@ -552,6 +558,7 @@ static int add_alert_impl(const unsigned char *pubkey_hash, time_t unlock_at, ti
     /* Source identification for logging */
     const char *client_ip = NULL;
     int client_port = 0;
+    srv_enter();
     for (int i = 0; i < max_clients; i++) {
         if (g_conn.subscribers[i].sock == client_fd) {
             client_ip = g_conn.subscribers[i].ip_address;
@@ -559,6 +566,7 @@ static int add_alert_impl(const unsigned char *pubkey_hash, time_t unlock_at, ti
             break;
         }
     }
+    srv_leave();
 
     /* --- ПРОВЕРКА НА ДУБЛИКАТЫ --- */
     int dup_idx = find_alert_index_by_id(rec, final_id);
@@ -872,7 +880,9 @@ void storage_snapshot_for_sub(int sub_index, int mode, const char *pubkey_hash_b
     shard_unlock(sh);
     }
     if (mode == MODE_LAST || mode == MODE_SINGLE) {
+        srv_enter();
         g_conn.subscribers[sub_index].close_after_send = true;
+        srv_leave();
     }
 }
 
@@ -1115,8 +1125,10 @@ void run_global_maintenance(void) {
     if (now - last_mesh_task >= sync_interval) { 
         last_mesh_task = now;
         
-        /* 1. Recalculate scores and evict dead nodes */
+        /* 1. Recalculate scores and evict dead nodes: conn-lock domain */
+        srv_enter();
         mesh_run_garbage_collector();
+        srv_leave();
 
         extern int port;
         
