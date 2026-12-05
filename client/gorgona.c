@@ -216,11 +216,12 @@ void print_help(const char *program_name)
     help_cmd("send <unlock> <expire> <message> <pubkey>",
              "send an encrypted, time-locked message");
     help_sub("use '-' as <message> to read the payload from stdin");
-
-    help_cmd("batch",
-             "send many messages over one connection, read from stdin");
-    help_sub("line format: UNLOCK|EXPIRE|PUBKEY|MESSAGE (message may contain '|')");
-    help_sub("lines starting with # are ignored; exit code is non-zero if any line failed");
+    help_cmd("send --batch",
+             "queue mode: read UNLOCK|EXPIRE|PUBKEY|MESSAGE lines from stdin");
+    help_sub("all lines go out over one connection with a single AUTH");
+    help_sub("lines starting with # are ignored; non-zero exit if any line failed");
+    help_sub("queue line: 2026-12-05 20:00:00|2026-12-06 20:00:00|RWTPQzuhzBw=|rotate logs");
+    help_sub("example:    gorgona send --batch < queue.txt");
 
     help_cmd("listen <mode> [<count>] [pubkey]",
              "subscribe to the message stream");
@@ -289,6 +290,15 @@ void print_help(const char *program_name)
     help_ex(program_name, "send \"$(date -u '+%Y-%m-%d %H:%M:%S')\" \"$(date -u -d '+30 days' '+%Y-%m-%d %H:%M:%S')\" \"app start\" \"RWTPQzuhzBw=.pub\"");
     printf("    %s$%s df -h | %s%s%s send \"$(date -u '+%%Y-%%m-%%d %%H:%%M:%%S')\" \"$(date -u -d '+30 days' '+%%Y-%%m-%%d %%H:%%M:%%S')\" - \"RWTPQzuhzBw=.pub\"\n",
            H_GRN, H_RST, H_WHT, program_name, H_RST);
+
+    printf("    %s$%s %s%s%s %-34s%s# Send a queue of messages over one connection%s\n",
+           H_GRN, H_RST, H_WHT, program_name, H_RST,
+           "send --batch < queue.txt", H_DIM, H_RST);
+    printf("      %s# each line: UNLOCK|EXPIRE|PUBKEY|MESSAGE%s\n", H_DIM, H_RST);
+    printf("      %s# 2026-12-05 20:00:00|2026-12-06 20:00:00|RWTPQzuhzBw=|rotate logs%s\n", H_DIM, H_RST);
+    printf("    %s$%s while read h; do echo \"$U|$E|$KEY|deploy $h\"; done < hosts.txt | \\\n      %s%s%s send --batch%s\n",
+           H_GRN, H_RST, H_WHT, program_name, H_RST, H_DIM, H_RST);
+    printf("      %s# fan-out one message per host, recipients from a file%s\n", H_DIM, H_RST);
 
     help_ex(program_name, "send-file /etc/nginx/conf.d/site.conf RWTPQzuhzBw=.pub");
     help_ex(program_name, "send-file --name conf.d/new_name_site.conf /etc/nginx/conf.d/site.conf RWTPQzuhzBw=.pub");
