@@ -98,8 +98,12 @@ char *read_from_stdin(size_t *out_len) {
 /**
  * Primary function to encrypt and transmit an alert to the Mesh.
  */
+int cmd_batch(int argc, char *argv[], int verbose_flag);
+
 int send_alert(int argc, char *argv[], int verbose_flag) {
     char *buffer = NULL;
+    if (argc == 2 && strcmp(argv[1], "--batch") == 0)
+        return cmd_batch(0, NULL, verbose_flag);
     if (argc != 5) {
         fprintf(stderr, "Usage: send <unlock_time> <expire_time> <message> <public_key_file>\n");
         return 1;
