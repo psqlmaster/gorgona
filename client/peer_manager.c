@@ -45,6 +45,9 @@
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <arpa/inet.h>
+#include <errno.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/select.h>
 #include <sys/stat.h> 
 #include <time.h>
@@ -203,6 +206,7 @@ static void reset_penalty(const char *ip) {
  * 3. Пропускает ноды, находящиеся под "штрафом" (Penalty Box).
  */
 int peer_manager_get_best_connection(void) {
+    int winner = -1, wfd = -1;
     char sticky_ip[INET_ADDRSTRLEN] = "";
     int sticky_port = 0;
     bool has_sticky = false;
@@ -251,35 +255,72 @@ int peer_manager_get_best_connection(void) {
      */
     if (peer_count == 0) return -1;
 
-    for (int i = 0; i < peer_count; i++) {
-        /* Пропускаем тех, кто в Penalty Box */
-        if (is_penalized(known_peers[i].ip)) {
+    /* 
+     * SLOW PATH: every candidate gets a non-blocking connect and all
+     * sockets are waited together; the first success wins. Dead nodes no
+     * longer cost one serial timeout each.
+     */
+    int cand[MAX_PEER_TARGETS], cand_fd[MAX_PEER_TARGETS], nfd = 0;
+    for (int i = 0; i < peer_count && nfd < MAX_PEER_TARGETS; i++) {
+        if (is_penalized(known_peers[i].ip)) continue;
+        if (strcmp(known_peers[i].ip, sticky_ip) == 0) continue;
+        struct sockaddr_in sa = {0};
+        sa.sin_family = AF_INET;
+        sa.sin_port = htons(known_peers[i].port);
+        if (inet_pton(AF_INET, known_peers[i].ip, &sa.sin_addr) != 1) continue;
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) continue;
+        fcntl(fd, F_SETFL, O_NONBLOCK);
+        if (connect(fd, (struct sockaddr *)&sa, sizeof sa) == 0) {
+            winner = i; wfd = fd; /* immediate accept (loopback/LAN) */
+            break;
+        }
+        if (errno != EINPROGRESS) {
+            close(fd);
+            peer_manager_mark_bad(known_peers[i].ip);
             continue;
         }
+        cand[nfd] = i; cand_fd[nfd] = fd; nfd++;
+    }
 
-        /* Пропускаем ту же sticky, которую мы только что проверили и она упала */
-        if (strcmp(known_peers[i].ip, sticky_ip) == 0) {
-            continue;
+    struct timeval tv = { PROBE_TIMEOUT_MS / 1000, (PROBE_TIMEOUT_MS % 1000) * 1000 };
+    while (nfd > 0 && winner < 0) {
+        fd_set wf; FD_ZERO(&wf);
+        int maxfd = -1;
+        for (int k = 0; k < nfd; k++) { FD_SET(cand_fd[k], &wf); if (cand_fd[k] > maxfd) maxfd = cand_fd[k]; }
+        int r = select(maxfd + 1, NULL, &wf, NULL, &tv);
+        if (r <= 0) break;
+        for (int k = nfd - 1; k >= 0 && winner < 0; k--) {
+            if (!FD_ISSET(cand_fd[k], &wf)) continue;
+            int err = 0; socklen_t el = sizeof err;
+            getsockopt(cand_fd[k], SOL_SOCKET, SO_ERROR, &err, &el);
+            if (err == 0) { winner = cand[k]; wfd = cand_fd[k]; }
+            else {
+                peer_manager_mark_bad(known_peers[cand[k]].ip);
+                close(cand_fd[k]);
+                cand_fd[k] = cand_fd[nfd - 1]; cand[k] = cand[nfd - 1]; nfd--;
+            }
         }
-
-        if (verbose) {
-            printf("Mesh: Probing candidate [%s:%d]... ", known_peers[i].ip, known_peers[i].port);
-            fflush(stdout);
+    }
+    if (winner < 0) { /* timeout: penalize everyone still pending */
+        for (int k = 0; k < nfd; k++) {
+            peer_manager_mark_bad(known_peers[cand[k]].ip);
+            close(cand_fd[k]);
         }
+    } else {
+        for (int k = 0; k < nfd; k++)
+            if (cand_fd[k] != wfd) close(cand_fd[k]);
+    }
 
-        /* Используем короткий таймаут (1 сек) для перебора */
-        int sd = connect_with_timeout(known_peers[i].ip, known_peers[i].port, 1000);
-        
-        if (sd >= 0) {
-            if (verbose) printf("CONNECTED\n");
-            reset_penalty(known_peers[i].ip);
-            /* Сохраняем новую успешную ноду как Sticky */
-            save_sticky_node(known_peers[i].ip, known_peers[i].port);
-            return sd; 
-        }
-
-        if (verbose) printf("FAILED\n");
-        peer_manager_mark_bad(known_peers[i].ip);
+    if (winner >= 0) {
+        int fl = fcntl(wfd, F_GETFL, 0);
+        fcntl(wfd, F_SETFL, fl & ~O_NONBLOCK);
+        int nd = 1;
+        setsockopt(wfd, IPPROTO_TCP, TCP_NODELAY, &nd, sizeof nd);
+        if (verbose) printf("Mesh: Connected to [%s:%d]\n", known_peers[winner].ip, known_peers[winner].port);
+        reset_penalty(known_peers[winner].ip);
+        save_sticky_node(known_peers[winner].ip, known_peers[winner].port);
+        return wfd;
     }
 
     return -1;
