@@ -375,10 +375,12 @@ void try_connect_peers() {
     if (interval < 1) interval = 1;
     if (logical_now - last_check < interval) return;
     last_check = logical_now;
-    /* Актуальные scores перед сортировкой */
+    /* Mesh tables and subscriber scans below are conn-lock domain.
+     * DNS calls under the lock are accepted latency debt, not a race. */
+    srv_enter();
     mesh_recalculate_scores();
     int *sorted = mesh_get_sorted_indices();
-    if (!sorted) return;
+    if (!sorted) { srv_leave(); return; }
     /* Сколько уже живых AUTHENTICATED пиров */
     int auth_count = 0;
     for (int i = 0; i < max_clients; i++) {
@@ -504,6 +506,7 @@ void try_connect_peers() {
         freeaddrinfo(res);
     }
     free(sorted);
+    srv_leave();
 }
 
 /*
@@ -948,9 +951,11 @@ static bool deliver_frame(int i, int sd, Subscriber *sub) {
                     sub->expected_msg_len) != 0) {
         return false;
     }
+    SRV_LOCK();
     sub->in_buffer = NULL;
     sub->read_state = READ_LEN;
     sub->in_pos = 0;
+    SRV_UNLOCK();
     return true;
 }
 
@@ -1471,6 +1476,7 @@ void run_server(int server_fd) {
                         /* [NODE LINKING & PORT AUTO-CORRECTION]
                          * Bind a pointer to the mesh node and take the logical port. */
                         int display_port = ntohs(address.sin_port);
+                        srv_enter();
                         g_conn.subscribers[i].node_ptr = NULL;
                         for (int n = 0; n < cluster_node_count; n++) {
                             if (mesh_addr_compare(&cluster_nodes[n], g_conn.subscribers[i].ip_address)) {
@@ -1480,6 +1486,7 @@ void run_server(int server_fd) {
                             }
                         }
                         g_conn.subscribers[i].port = display_port;
+                        srv_leave();
                         g_conn.subscribers[i].connect_time = time(NULL);
                         g_conn.subscribers[i].out_head = NULL;
                         g_conn.subscribers[i].out_tail = NULL;
@@ -1524,11 +1531,15 @@ void run_server(int server_fd) {
             }
             if (g_conn.client_sockets[i] <= 0) continue;
             if (evs[k].events & (EPOLLIN | EPOLLERR | EPOLLHUP)) {
+                /* Whole conn-side framing step under SRV: core threads
+                 * snapshot subscribers[] at dispatch and must not see a
+                 * half-updated state machine. */
+                SRV_LOCK();
                 process_client_input(i, sd, server_fd);
+                if (g_conn.client_sockets[i] > 0 && g_conn.subscribers[i].close_requested)
+                    cleanup_subscriber(i);
+                SRV_UNLOCK();
             }
-            /* Deferred disconnect requested by a core handler. */
-            if (g_conn.client_sockets[i] > 0 && g_conn.subscribers[i].close_requested)
-                cleanup_subscriber(i);
         }
 
         /* Paused frames (queue was full) must retry even when their socket
@@ -1536,8 +1547,11 @@ void run_server(int server_fd) {
          * event will ever arrive to wake this up. timeout_ms is pinned to
          * 10ms while any frame is pending, making this sweep cheap. */
         for (int i = 0; i < max_clients; i++) {
-            if (g_conn.subscribers[i].frame_pending && g_conn.client_sockets[i] > 0)
+            if (g_conn.subscribers[i].frame_pending && g_conn.client_sockets[i] > 0) {
+                SRV_LOCK();
                 process_client_input(i, g_conn.client_sockets[i], server_fd);
+                SRV_UNLOCK();
+            }
         }
     }
 }

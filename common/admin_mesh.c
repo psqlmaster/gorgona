@@ -9,6 +9,17 @@
 #define SPEED_WINDOW_SEC     60     /* Окно усреднения: 60 секунд */
 #define SPEED_EVENTS_MAX     256    /* Максимум событий в буфере на ноду */
 #include "admin_mesh.h"
+
+/* Conn-lock perimeter for mesh tables; the client build is single-threaded */
+#ifdef GORGONA_CLIENT
+    #define MESH_SRV_ENTER() ((void)0)
+    #define MESH_SRV_LEAVE() ((void)0)
+#else
+    void srv_enter(void);
+    void srv_leave(void);
+    #define MESH_SRV_ENTER() srv_enter()
+    #define MESH_SRV_LEAVE() srv_leave()
+#endif
 #include "common.h" 
 #include <openssl/evp.h>
 #include <openssl/sha.h>
@@ -174,8 +185,9 @@ void mesh_update_speed(const char *ip, size_t bytes, double delta) {
     (void)delta;
     init_speed_trackers();
     
+    MESH_SRV_ENTER();
     int node_idx = find_node_index_by_ip(ip);
-    if (node_idx < 0 || node_idx >= CLUSTER_MAX_NODES) return;
+    if (node_idx < 0 || node_idx >= CLUSTER_MAX_NODES) { MESH_SRV_LEAVE(); return; }
     
     SpeedTracker *t = &speed_trackers[node_idx];
     uint64_t now_sec = (uint64_t)time(NULL);
@@ -231,9 +243,11 @@ void mesh_update_speed(const char *ip, size_t bytes, double delta) {
     
     /* 6. Write to MeshNode metrics */
     cluster_nodes[node_idx].metrics.rolling_avg_speed = smoothed;
+    MESH_SRV_LEAVE();
 }
 
 void mesh_update_rtt(const char *ip, double rtt_ms) {
+    MESH_SRV_ENTER();
     for (int i = 0; i < cluster_node_count; i++) {
         if (mesh_addr_compare(&cluster_nodes[i], ip)) {
             cluster_nodes[i].metrics.last_rtt = rtt_ms;
@@ -243,6 +257,7 @@ void mesh_update_rtt(const char *ip, double rtt_ms) {
             cluster_nodes[i].status = PEER_STATUS_AUTHENTICATED;
         }
     }
+    MESH_SRV_LEAVE();
 }
 
 void mesh_run_garbage_collector() {
@@ -524,6 +539,7 @@ const char* mesh_get_best_peer_ip() {
  * Logic differs between Client (force save everything) and Server (save high-quality peers).
  */
 void mesh_save_peers_cache() {
+    MESH_SRV_ENTER();
     int nodes_to_save = 0;
     
     /* 1. Count nodes based on role */
@@ -545,6 +561,7 @@ void mesh_save_peers_cache() {
         if (verbose) {
             log_event("DEBUG", -1, NULL, 0, "Mesh: Peer cache save skipped (Table empty)");
         }
+        MESH_SRV_LEAVE();
         return;
     }
 
@@ -555,6 +572,7 @@ void mesh_save_peers_cache() {
     FILE *fp = fopen(cache_path, "w");
     if (!fp) {
         log_event("ERROR", -1, NULL, 0, "Mesh: Failed to open %s for writing", cache_path);
+        MESH_SRV_LEAVE();
         return;
     }
 
@@ -581,6 +599,7 @@ void mesh_save_peers_cache() {
     if (verbose) {
         log_event(MESH_LOG_LEVEL, -1, NULL, 0, "Mesh: Cache file updated (%d nodes saved)", saved);
     }
+    MESH_SRV_LEAVE();
 }
 
 /**
