@@ -43,6 +43,7 @@ static const char *g_journal = "journal.txt";
 static int g_hold_sec = 5;
 static int g_check_order = 0;       /* parse ACK ids, count order inversions */
 static int g_single_key = 0;        /* pin every frame to one key (one shard) */
+static int g_reuse_frames = 0;      /* encrypt once per key, resend raw (queue saturation) */
 static int g_refresh_ts = 0;        /* rewrite timestamps on replay */
 
 typedef struct { char **keys; int n; } keyset_t;   /* full paths to .pub */
@@ -152,10 +153,44 @@ typedef struct {
     long inversions; /* pairs where the later ACK carries a smaller id */
 } worker_t;
 
+/* Pre-encrypt one SEND frame per key so the loop can resend without RSA */
+static char **build_frames(size_t *lens) {
+    char **fr = calloc(g_keyset.n, sizeof(char *));
+    size_t *ln = lens ? lens : calloc(g_keyset.n, sizeof(size_t));
+    time_t unlock = time(NULL), expire = unlock + 86400;
+    for (int k = 0; k < g_keyset.n; k++) {
+        char plain[128];
+        snprintf(plain, sizeof plain, "reuse-%d", k);
+        unsigned char *enc, *key, *iv, *tag; size_t el, kl, il, tl;
+        if (encrypt_message(plain, &enc, &el, &key, &kl, &iv, &il, &tag, &tl,
+                            g_keyset.keys[k], 0)) { free(fr); free(ln); return NULL; }
+        FILE *fp = fopen(g_keyset.keys[k], "r");
+        EVP_PKEY *pk = fp ? PEM_read_PUBKEY(fp, NULL, NULL, NULL) : NULL;
+        if (fp) fclose(fp);
+        size_t hl; unsigned char *ph = pk ? compute_pubkey_hash(pk, &hl, 0) : NULL;
+        if (pk) EVP_PKEY_free(pk);
+        char *eb = base64_encode(enc, el), *kb = base64_encode(key, kl);
+        char *ib = base64_encode(iv, il), *tb = base64_encode(tag, tl);
+        char *hb = ph ? base64_encode(ph, hl) : NULL;
+        int len = snprintf(NULL, 0, "SEND|%s|%ld|%ld|%s|%s|%s|%s",
+                           hb ? hb : "", (long)unlock, (long)expire, eb, kb, ib, tb);
+        fr[k] = malloc(len + 1); ln[k] = len;
+        snprintf(fr[k], len + 1, "SEND|%s|%ld|%ld|%s|%s|%s|%s",
+                 hb ? hb : "", (long)unlock, (long)expire, eb, kb, ib, tb);
+        free(hb); free(eb); free(kb); free(ib); free(tb); free(ph);
+        free(enc); free(key); free(iv); free(tag);
+    }
+    if (!lens) free(ln);
+    return fr;
+}
+
 static void *send_worker(void *arg) {
     worker_t *w = arg;
     int s = tcp_connect();
     if (s < 0 || auth(s, 0)) { fprintf(stderr, "worker %d: connect/auth failed\n", w->id); return NULL; }
+
+    char **rframes = g_reuse_frames ? build_frames(NULL) : NULL;
+    if (g_reuse_frames && !rframes) { fprintf(stderr, "worker %d: frame build failed\n", w->id); return NULL; }
 
     time_t unlock = time(NULL);
     time_t expire = unlock + 86400;
@@ -166,6 +201,11 @@ static void *send_worker(void *arg) {
         if (g_check_order && g_single_key) kidx = 0;
         else if (g_shuffle) kidx = (int)(xorshift64() % (uint64_t)g_keyset.n);
         else kidx = (int)((w->id * (long)g_count + i) % g_keyset.n);
+        if (rframes) {
+            if (send_frame(s, rframes[kidx], strlen(rframes[kidx]))) break;
+            w->done++;
+            goto drain;
+        }
         snprintf(plain, sizeof plain, "bench-%d-%ld", w->id, i);
 
         unsigned char *enc, *key, *iv, *tag; size_t el, kl, il, tl;
@@ -194,6 +234,7 @@ static void *send_worker(void *arg) {
         free(enc); free(key); free(iv); free(tag);
         w->done++;
 
+drain:
         /* Drain server ACKs once per batch so the socket never wedges. */
         if (w->done % g_batch == 0) {
             unsigned long long prev = 0;
@@ -220,7 +261,7 @@ static void *send_worker(void *arg) {
         free(ack); w->done--;
     }
     close(s);
-    return NULL;
+    return NULL; /* reuse frames intentionally leaked: one per worker, bounded */
 }
 
 static int mode_send(void) {
@@ -392,6 +433,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--refresh-ts")) { g_refresh_ts = 1; }
         else if (!strcmp(argv[i], "--check-ack-order")) { g_check_order = 1; }
         else if (!strcmp(argv[i], "--single-key")) { g_single_key = 1; }
+        else if (!strcmp(argv[i], "--reuse-frames")) { g_reuse_frames = 1; }
         else if (!strcmp(argv[i], "--hold")) { NEXT("--hold"); g_hold_sec = atoi(argv[i]); }
         else { fprintf(stderr, "unknown arg %s\n", argv[i]); return 2; }
     }
