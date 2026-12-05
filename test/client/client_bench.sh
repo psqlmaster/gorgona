@@ -5,7 +5,7 @@
 # per phase plus process overhead (wall time minus network phases).
 # Usage: CONF=/abs/gorgona.conf KEYS="/abs/a.pub /abs/b.pub" ./client_bench.sh [N] [PAR_LIST]
 set -u
-BIN=${BIN:-./gorgona}
+BIN=${BIN:-gorgona}
 CONF=${CONF:?set CONF to an absolute client config path}
 N=${1:-20}
 PAR_LIST=${2:-"1 4 16"}
