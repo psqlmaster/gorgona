@@ -44,6 +44,11 @@ Upon completion, both binaries will be compiled:
 - `../gorgona` (Client)
 - `../gorgonad` (Server / Node)
 
+> Note: since gorgonad v3.5.9 the server reactor uses Linux `epoll`/`eventfd`. On BSD they
+> are provided by a compatibility module (`common/bsd_compat.h`: epoll over kqueue, eventfd
+> over a self-connected AF_UNIX datagram socket). The server on BSD is functional but
+> considered experimental - production mesh nodes should run Linux.
+
 Symlinks are also created directly inside the `FreeBSD/` directory for convenience.
 
 ---

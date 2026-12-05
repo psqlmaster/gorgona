@@ -60,6 +60,7 @@ SERVER_SRC := $(ROOT_DIR)/server/gorgonad.c \
               $(ROOT_DIR)/server/commands.c \
               $(ROOT_DIR)/server/metrics.c \
               $(ROOT_DIR)/server/alert_chaining.c \
+              $(ROOT_DIR)/server/events.c \
               $(COMMON_SRC)
 
 # --- Object File Logic ---
