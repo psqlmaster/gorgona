@@ -30,7 +30,7 @@ COMMON_SRC  := common/encrypt.c common/common.c common/admin_mesh.c common/lz4.c
 
 CLIENT_SRC  := client/gorgona.c client/globals.c client/alert_send.c \
                client/alert_listen.c client/config.c client/client_history.c \
-               client/peer_manager.c client/file_sync.c $(COMMON_SRC)
+               client/peer_manager.c client/file_sync.c client/client_session.c $(COMMON_SRC)
 
 SERVER_SRC  := server/gorgonad.c server/config.c server/gorgona_utils.c \
                server/server_handler.c server/snowflake.c server/alert_db.c \
