@@ -12,6 +12,7 @@
 #include "admin_mesh.h"
 #include "peer_manager.h"
 #include "file_sync.h"
+#include "client_session.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -236,6 +237,8 @@ void daemon_exec(const char *command, int verbose) {
     }
 }
 
+static void exec_async(const char *cmd, uint64_t id, const char *hash, int sock, int limit);
+
 static void execute_pending_alert(int sock, PendingAlert *pa, int verbose, Config *config, int do_execute, int daemon_exec_flag) {
     size_t encrypted_len, encrypted_key_len, iv_len, tag_len;
     unsigned char *encrypted = base64_decode(pa->encrypted_text, &encrypted_len);
@@ -326,10 +329,7 @@ static void execute_pending_alert(int sock, PendingAlert *pa, int verbose, Confi
         if (daemon_exec_flag) {
             daemon_exec(final_command, verbose);
         } else {
-            int exec_ret = system(final_command);
-            if (exec_ret != 0 && verbose) {
-                fprintf(stderr, "Pending command returned error code: %d\n", exec_ret);
-            }
+            exec_async(final_command, pa->id, pa->pubkey_hash_b64, sock, 0);
         }
         free(final_command);
     } else {
@@ -385,6 +385,52 @@ static void internal_reply_error(int sock, const char *target_hash, const char *
 
     free(enc); free(enc_key); free(iv); free(tag);
     free(e_b64); free(k_b64); free(i_b64); free(t_b64);
+}
+
+/* Async command execution: fork so the read cycle never blocks on user
+ * commands; children are reaped in the loop and keep timeout feedback. */
+#define MAX_RUNNING 32
+static struct { pid_t pid; uint64_t id; char hash[256]; int sock; int limit; } running[MAX_RUNNING];
+static int nrunning = 0;
+
+static void exec_async(const char *cmd, uint64_t id, const char *hash, int sock, int limit) {
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(sock); /* the command must not hold the subscription socket */
+        execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
+        _exit(127);
+    } else if (pid > 0 && nrunning < MAX_RUNNING) {
+        running[nrunning].pid = pid;
+        running[nrunning].id = id;
+        running[nrunning].sock = sock;
+        running[nrunning].limit = limit;
+        snprintf(running[nrunning].hash, sizeof(running[nrunning].hash), "%s", hash ? hash : "");
+        nrunning++;
+    } else if (pid < 0) {
+        perror("fork");
+    }
+}
+
+static void reap_children(int verbose) {
+    for (int i = 0; i < nrunning; ) {
+        int status;
+        pid_t r = waitpid(running[i].pid, &status, WNOHANG);
+        if (r == 0) { i++; continue; }
+        if (r > 0 && WIFEXITED(status)) {
+            int code = WEXITSTATUS(status);
+            if (code == 124 || code == 137) {
+                char fb[512];
+                snprintf(fb, sizeof(fb),
+                         "Error: execution timed out! Limit in config file for this command: %d seconds. Command aborted.",
+                         running[i].limit);
+                log_event("ERROR", -1, NULL, 0, "Alert ID %" PRIu64 ": %s", running[i].id, fb);
+                internal_reply_error(running[i].sock, running[i].hash, fb, verbose);
+            } else if (code != 0 && verbose) {
+                fprintf(stderr, "Async command exited with code %d\n", code);
+            }
+        }
+        running[i] = running[--nrunning];
+    }
 }
 
 /**
@@ -681,6 +727,7 @@ void parse_response(int sock, const char *response, const char *expected_pubkey_
             client_history_record(id);
 
             char *final_cmd = NULL;
+            int cmd_limit = 0;
             if (config->exec_count == 0) {
                 final_cmd = strdup(text);
             } else {
@@ -711,7 +758,7 @@ void parse_response(int sock, const char *response, const char *expected_pubkey_
                     if (strncmp(text, ec->key, k_match_len) == 0) {
                         if (text[k_match_len] == '\0' ||
                             isspace((unsigned char)text[k_match_len])) {
-
+                            cmd_limit = ec->time_limit;
                             const char *args = text + k_match_len;
                             while (isspace((unsigned char)*args)) args++;
 
@@ -740,28 +787,8 @@ void parse_response(int sock, const char *response, const char *expected_pubkey_
                     log_event("INFO", -1, NULL, 0, "Execution: Launching daemon: %s", final_cmd);
                     daemon_exec(final_cmd, verbose);
                 } else {
-                    log_event("INFO", -1, NULL, 0, "Execution: Running: %s", final_cmd);
-                    int res = system(final_cmd);
-                    int exit_status = WEXITSTATUS(res);
-
-                    if (WIFEXITED(res) && (exit_status == 124 || exit_status == 137)) {
-                        char feedback[512];
-                        int limit = 0;
-                        for (int j = 0; j < config->exec_count; j++) {
-                            if (strncmp(text, config->exec_commands[j].key,
-                                        strlen(config->exec_commands[j].key)) == 0) {
-                                limit = config->exec_commands[j].time_limit;
-                                break;
-                            }
-                        }
-                        snprintf(feedback, sizeof(feedback),
-                                 "Error: execution timed out! Limit in config file for this command: %d seconds. Command aborted.",
-                                 limit);
-                        log_event("ERROR", -1, NULL, 0, "Alert ID %" PRIu64 ": %s", id, feedback);
-                        internal_reply_error(sock, pubkey_hash_b64, feedback, verbose);
-                    } else if (res != 0) {
-                        log_event("WARN", -1, NULL, 0, "Execution: Process exited with code %d", exit_status);
-                    }
+                    log_event("INFO", -1, NULL, 0, "Execution: Running async: %s", final_cmd);
+                    exec_async(final_cmd, id, pubkey_hash_b64, sock, cmd_limit);
                 }
                 free(final_cmd);
             } else {
@@ -928,12 +955,11 @@ int listen_alerts(int argc, char *argv[], int verbose, int execute, int daemon_e
                 log_event("DEBUG", -1, NULL, 0, "Starting subscription session for key %s", current_pubkey_hash);
             }
 
-            /* --- ESTABLISH MESH-AWARE CONNECTION --- */ 
-            /* peer_manager_load_cache automatically detects l2_mesh_enabled 
-               and adjusts the candidate list accordingly. */
-            peer_manager_load_cache(&config);
-            sock = peer_manager_get_best_connection();
-            
+            /* --- ESTABLISH MESH-AWARE SESSION (connect + optional L2 AUTH) --- */
+            SessionTimers stm;
+            char current_ip[INET_ADDRSTRLEN] = "unknown";
+            sock = session_open(&config, current_ip, sizeof(current_ip), &stm);
+
             if (sock < 0) {
                 /* Display error only if it's the first attempt or we are in persistent mode */
                 if (should_reconnect || !any_key_success) {
@@ -941,62 +967,7 @@ int listen_alerts(int argc, char *argv[], int verbose, int execute, int daemon_e
                 }
                 goto backoff;
             }
-
-            /* Identify the winning node for debug and penalty logic */
-            char current_ip[INET_ADDRSTRLEN] = "unknown";
-            struct sockaddr_in p_addr; 
-            socklen_t p_l = sizeof(p_addr);
-            if (getpeername(sock, (struct sockaddr *)&p_addr, &p_l) == 0) {
-                inet_ntop(AF_INET, &p_addr.sin_addr, current_ip, sizeof(current_ip));
-            }
-
-            log_event(MESH_LOG_LEVEL, -1, current_ip, ntohs(p_addr.sin_port), "Connection established");
-
-            /* --- LAYER 2 HANDSHAKE --- */
-            if (l2_mesh_enabled) {
-                char auth_req[256];
-                /* 
-                 * Strict Protocol Update:
-                 * We must send exactly 4 fields after AUTH|: [psk|max_alerts|max_ttl|port].
-                 * For a standard listener client, we send '0' for the last three fields.
-                 */
-                int auth_len = snprintf(auth_req, sizeof(auth_req), "AUTH|%s|0|0|0", config.sync_psk);
-                uint32_t auth_len_net = htonl(auth_len);
-                
-                /* Perform PSK-based authentication */
-                if (send(sock, &auth_len_net, sizeof(uint32_t), MSG_NOSIGNAL) != sizeof(uint32_t) ||
-                    send(sock, auth_req, auth_len, MSG_NOSIGNAL) != auth_len) {
-                    peer_manager_mark_bad(current_ip);
-                    close(sock); 
-                    continue; /* Try next available node */
-                }
-
-                /* 
-                 * Drain AUTH_SUCCESS from socket. 
-                 * The server now responds with "AUTH_SUCCESS|max_alerts|max_ttl".
-                 */
-                uint32_t a_resp_len_n;
-                if (recv(sock, &a_resp_len_n, sizeof(uint32_t), MSG_WAITALL) == sizeof(uint32_t)) {
-                    size_t a_resp_len = ntohl(a_resp_len_n);
-                    if (a_resp_len < 1024) {
-                        char a_buf[1024];
-                        ssize_t read_bytes = recv(sock, a_buf, a_resp_len, MSG_WAITALL);
-                        if (read_bytes > 0) {
-                            a_buf[read_bytes] = '\0';
-                            log_event(MESH_LOG_LEVEL, -1, NULL, 0, "Mesh Status: %s", a_buf);
-
-                            /* Safety: check if the server explicitly rejected us */
-                            if (strstr(a_buf, "Error:")) {
-                                log_event("ERROR", -1, NULL, 0, "Auth Error: %s", a_buf);
-                                close(sock);
-                                goto backoff;
-                            }
-                        }
-                    }
-                }
-            } else {
-                log_event(MESH_LOG_LEVEL, -1, NULL, 0, "Mesh Status: Skipping L2 Handshake (Legacy Mode Active)");
-            }
+            log_event("DEBUG", -1, current_ip, 0, "Connection established");
 
             /* --- STANDARD COMMAND (LISTEN/SUBSCRIBE) --- */
             size_t needed_len = 512;
@@ -1059,8 +1030,15 @@ int listen_alerts(int argc, char *argv[], int verbose, int execute, int daemon_e
 
                 fd_set readfds; FD_ZERO(&readfds); FD_SET(sock, &readfds);
                 struct timeval timeout = { .tv_sec = 2, .tv_usec = 0 };
+                /* Wake early when the earliest pending alert unlocks (capped at 2s) */
+                time_t next_unlock = 0;
+                for (PendingAlert *p = pending_alerts; p; p = p->next)
+                    if (!next_unlock || p->unlock_at < next_unlock) next_unlock = p->unlock_at;
+                if (next_unlock > now && next_unlock - now < timeout.tv_sec)
+                    timeout.tv_sec = (long)(next_unlock - now);
 
                 int activity = select(sock + 1, &readfds, NULL, NULL, &timeout);
+                reap_children(verbose);
                 if (activity < 0) { if (errno == EINTR) continue; connection_ok = 0; break; }
                 if (activity == 0) {
                     /* For one-time modes, we exit after a silence timeout */
