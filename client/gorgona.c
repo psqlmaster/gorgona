@@ -296,8 +296,8 @@ void print_help(const char *program_name)
            "send --batch < queue.txt", H_DIM, H_RST);
     printf("      %s# each line: UNLOCK|EXPIRE|PUBKEY|MESSAGE%s\n", H_DIM, H_RST);
     printf("      %s# 2026-12-05 20:00:00|2026-12-06 20:00:00|RWTPQzuhzBw=|rotate logs%s\n", H_DIM, H_RST);
-    printf("    %s$%s for ((i=0;i<5;i++)); do echo \"$(date -u '+%%Y-%%m-%%d %%H:%%M:%%S')|$(date -u -d '+60 minutes' '+%%Y-%%m-%%d %%H:%%M:%%S')|4YzEYpwB9hc=.pub|ping $i\"; done | \\\n      %s%s%s send --batch%s\n",
-           H_GRN, H_RST, H_WHT, program_name, H_RST, H_DIM, H_RST);
+    printf("    %s$%s for ((i=0;i<5;i++)); do echo \"$(date -u '+%%Y-%%m-%%d %%H:%%M:%%S')|$(date -u -d '+60 minutes' '+%%Y-%%m-%%d %%H:%%M:%%S')|4YzEYpwB9hc=.pub|ping $i\"; done | \\\n      %s%s%s send --batch\n",
+           H_GRN, H_RST, H_WHT, program_name, H_RST);
     printf("      %s# batch: 5 ok, 0 failed via 192.168.1.200%s\n", H_DIM, H_RST);
     printf("    %s$%s while read h; do echo \"$U|$E|$KEY|deploy $h\"; done < hosts.txt | \\\n      %s%s%s send --batch\n",
            H_GRN, H_RST, H_WHT, program_name, H_RST);
