@@ -69,7 +69,7 @@ $$H_i = \text{XXH3-64}\Big(\text{ID}_i \;\parallel\; H_{i-1} \;\parallel\; \text
 
 The ecosystem comprises three core components:
 * **`gorgonad`**: The high-performance mesh daemon responsible for distributed storage, peer synchronization, and encrypted alert delivery.
-* **`gorgona`**: An autonomous intelligent CLI client featuring self-healing connectivity, parallel peer probing (Happy Eyeballs), and local deduplication for exactly-once execution.
+* **`gorgona`**: An autonomous intelligent CLI client featuring self-healing connectivity with parallel non-blocking peer probes, a single-session batch queue (`send --batch`), asynchronous command execution under `-e`, and local deduplication for exactly-once execution.
 * **`gorgona_stheno`**: A containerized web gateway and management dashboard providing a real-time alert stream, multi-key subscription controls, robust snapshot synchronization, and authenticated webhook dispatching.
 
 #### Features
@@ -83,6 +83,8 @@ The ecosystem comprises three core components:
     - **Smart Mesh Mode**: Enabled by providing a `sync_psk` in the client config. The client uses the Layer 2 Management Plane to discover the full cluster topology via PEX, monitors peer health (Gorgona Score), and automatically switches to the fastest available node.
     - **Legacy Mode**: Active when `sync_psk` is omitted or commented out. The client acts as a traditional point-to-point utility, connecting strictly to the single IP/Port defined in the configuration.
 - **Execution Sovereignty**: Uses a memory-mapped persistent history log (`<data_dir>/history.log`, default: `/var/lib/gorgona/history.log`) to ensure that even if the client jumps between different servers, a unique Snowflake command is executed exactly once.
+- **Batch Queue Ingestion**: `gorgona send --batch` streams thousands of time-locked messages over one authenticated session at ~1600 msg/s, with per-line error attribution and recipient key caching.
+- **Non-blocking Command Execution**: under `-e`, decrypted commands run in forked children while the listener keeps receiving; execution timeouts still report back to the alert sender.
 - **Performance-Based Routing (Gorgona Score)**: Real-time health monitoring using RTT latency and rolling-average throughput. The system autonomously prioritizes high-performance paths and suppresses "toxic" (slow or unstable) nodes.
 - **Continuous Anti-Entropy (Exponential Tail Sampling)**: Nodes don't just sync by MaxID; they perform a recursive "Common Ancestor" search using hash samples. This allows the system to autonomously "heal" gaps in history and reconcile divergent branches (forks) with minimal network traffic.
 - **Time-Locked Execution**: A decentralized "crypto-cron" with 1ms precision. Encrypted payloads are strictly time-bound: they unlock exactly at `unlock_at` and are automatically purged after `expire_at`.
@@ -199,6 +201,13 @@ git clone https://github.com/psqlmaster/gorgona.git
 cd gorgona
 ```
 
+Minimal source-only checkout for building (skips `test/`, `plugins/`, `docs/` blobs entirely):
+
+```bash
+git clone --depth 1 --filter=blob:none --sparse https://github.com/psqlmaster/gorgona.git
+cd gorgona && git sparse-checkout set common client server
+```
+
 Install dependencies (OpenSSL required):
 
 - On Debian/Ubuntu: `sudo apt update && sudo apt install -y libssl-dev git gcc make`
@@ -210,7 +219,7 @@ Install dependencies (OpenSSL required):
 
 > Note: Tested on Debian, Fedora, Centos and RED OS.
 > Binary Compatibility
-> Official `.deb` packages are built on **Debian 13 (Trixie)**. 
+> Official `.deb` packages are built on **Debian 12 (Bookworm)**. 
 > While they are compatible with most modern Linux distributions, for older systems or non-Debian distros, it is recommended to build from source.
 
 Build the project:
@@ -475,6 +484,21 @@ gorgona send "$(date -u -d '+30 seconds' '+%Y-%m-%d %H:%M:%S')" "$(date -u -d '+
 cat message.txt | gorgona send "$(date -u '+%Y-%m-%d %H:%M:%S')" "$(date -u -d '+30 days' '+%Y-%m-%d %H:%M:%S')" - "RWTPQzuhzBw=.pub"
 ```
 
+**Batch queue mode** - send many messages over ONE connection with a single AUTH.
+Reads `UNLOCK|EXPIRE|PUBKEY|MESSAGE` lines from stdin (the message may contain `|`; `#` lines are comments):
+
+```bash
+for ((i=0;i<5;i++)); do echo "$(date -u '+%Y-%m-%d %H:%M:%S')|$(date -u -d '+60 minutes' '+%Y-%m-%d %H:%M:%S')|4YzEYpwB9hc=.pub|ping $i"; done | gorgona send --batch
+```
+
+Output:
+
+```
+batch: 5 ok, 0 failed via 192.168.1.200
+```
+
+~1600 msg/s per session versus ~300 msg/s for repeated one-shot `send` calls (5x+). Recipient keys are parsed once per distinct pubkey and cached for the whole run.
+
 #### Listen for Messages
 
 ```bash
@@ -570,7 +594,7 @@ cmd="status BQQCyN8zo4La2lRSIQ2jLp5imEa0JzdXp2PKogP3"; echo "$cmd" | nc 46.138.2
 **Output:**
 ```ini
 --- Gorgona Node [46.138.247.148 7777] Detailed Status ---
-Version: 3.5.8
+Version: 3.5.11
 Uptime: 0d 0h 1m
 Connections:
   - Active Clients: 3 / 1024
@@ -897,7 +921,7 @@ graph TD
 
 **Client Architecture**
 
-The `gorgona` client is a stateless CLI with a self-healing connection engine: it prefers the last known good **sticky node** (`<data_dir>/sticky_node`), falls back to parallel non-blocking probes (Happy Eyeballs) across peers learned from PEX gossip (`peers.cache`), and quarantines failures in a shared penalty table (`/dev/shm/gorgona_penalties`). Exactly-once semantics come from an append-only `history.log` watermark; time-locked payloads wait in an in-RAM pending queue until their `unlock_at` moment.
+The `gorgona` client is a stateless CLI with a self-healing connection engine: it prefers the last known good **sticky node** (`<data_dir>/sticky_node`), falls back to parallel non-blocking probes (Happy Eyeballs) across peers learned from PEX gossip (`peers.cache`), and quarantines failures in a shared penalty table (`/dev/shm/gorgona_penalties`). Exactly-once semantics come from an append-only `history.log` watermark; time-locked payloads wait in an in-RAM pending queue until their `unlock_at` moment. The listener never blocks on user commands (they run in forked children with timeout feedback preserved), reads frames incrementally so a large transfer cannot stall timelock processing, and wakes exactly when the next pending alert unlocks.
 
 ```mermaid
 graph TD
