@@ -440,3 +440,121 @@ int send_revocation(int argc, char *argv[], int verbose_flag) {
     free(cmd);
     return 0;
 }
+
+/* -------------------------------------------------------------------------
+ * batch: send many messages over ONE mesh session.
+ * stdin lines: UNLOCK|EXPIRE|PUBKEY|MESSAGE (message may contain '|').
+ * Recipient keys are parsed once per distinct PUBKEY and cached.
+ * ------------------------------------------------------------------------- */
+int cmd_batch(int argc, char *argv[], int verbose_flag) {
+    (void)argc; (void)argv;
+    struct batch_key { char *arg; EVP_PKEY *pk; char *hash_b64; } cache[32];
+    int ncache = 0;
+
+    Config config;
+    read_config(config_file_path, &config, verbose_flag);
+    if (config.sync_psk[0] != '\0') mesh_init(config.sync_psk);
+
+    SessionTimers tm;
+    char ip[INET_ADDRSTRLEN] = "unknown";
+    int sock = session_open(&config, ip, sizeof(ip), &tm);
+    if (sock < 0) {
+        log_event("ERROR", -1, NULL, 0, "Mesh: All node candidates are unreachable");
+        return 1;
+    }
+
+    char *line = NULL;
+    size_t cap = 0;
+    ssize_t n;
+    int ok = 0, fail = 0;
+
+    while ((n = getline(&line, &cap, stdin)) != -1) {
+        while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = '\0';
+        if (n <= 0 || line[0] == '#') continue;
+
+        char *f1 = strchr(line, '|');
+        char *f2 = f1 ? strchr(f1 + 1, '|') : NULL;
+        char *f3 = f2 ? strchr(f2 + 1, '|') : NULL;
+        if (!f3) { fprintf(stderr, "SKIP malformed line: %s\n", line); fail++; continue; }
+        *f1++ = '\0';
+        *f2++ = '\0';
+        *f3++ = '\0';
+        char *key_arg = f2;
+
+        time_t unlock_at = parse_datetime(line);
+        time_t expire_at = parse_datetime(f1);
+        if (unlock_at == -1 || expire_at == -1) { fprintf(stderr, "SKIP bad time: %s\n", line); fail++; continue; }
+
+        /* Find the cached entry by the raw pubkey argument */
+        int ci = -1;
+        size_t key_len = strlen(key_arg);
+        ci = -1;
+        for (int i = 0; i < ncache; i++)
+            if (strlen(cache[i].arg) == key_len && strncmp(cache[i].arg, key_arg, key_len) == 0) { ci = i; break; }
+
+        if (ci < 0) {
+            if (ncache >= 32) { fprintf(stderr, "SKIP too many recipients: %s\n", line); fail++; continue; }
+            char pub_path[PATH_MAX];
+            if (key_arg_resolve(key_arg, "pub", pub_path, sizeof(pub_path)) != 0) {
+                fprintf(stderr, "SKIP key not found: %s\n", key_arg);
+                fail++; continue;
+            }
+            FILE *fp = fopen(pub_path, "rb");
+            EVP_PKEY *pk = fp ? PEM_read_PUBKEY(fp, NULL, NULL, NULL) : NULL;
+            if (fp) fclose(fp);
+            if (!pk) { fprintf(stderr, "SKIP bad public key: %s\n", pub_path); fail++; continue; }
+            size_t hl;
+            unsigned char *ph = compute_pubkey_hash(pk, &hl, verbose_flag);
+            if (!ph) { EVP_PKEY_free(pk); fail++; continue; }
+            ci = ncache++;
+            cache[ci].arg = strndup(key_arg, key_len);
+            cache[ci].pk = pk;
+            cache[ci].hash_b64 = base64_encode(ph, hl);
+            free(ph);
+            sanitize_b64(cache[ci].hash_b64);
+        }
+
+        unsigned char *enc = NULL, *enckey = NULL, *iv = NULL, *tag = NULL;
+        size_t el, kl, il, tl;
+        if (encrypt_message_bin_pkey((const uint8_t *)f3, strlen(f3), &enc, &el,
+                                     &enckey, &kl, &iv, &il, &tag, &tl,
+                                     cache[ci].pk, verbose_flag) != 0) {
+            fprintf(stderr, "SKIP encrypt failed: %s\n", line); fail++; continue;
+        }
+        char *eb = base64_encode(enc, el), *kb = base64_encode(enckey, kl);
+        char *ib = base64_encode(iv, il), *tb = base64_encode(tag, tl);
+        sanitize_b64(eb); sanitize_b64(kb); sanitize_b64(ib); sanitize_b64(tb);
+
+        int total_len = snprintf(NULL, 0, "SEND|%s|%ld|%ld|%s|%s|%s|%s",
+                                 cache[ci].hash_b64, (long)unlock_at, (long)expire_at, eb, kb, ib, tb);
+        char *frame = malloc(total_len + 1);
+        if (frame) {
+            snprintf(frame, total_len + 1, "SEND|%s|%ld|%ld|%s|%s|%s|%s",
+                     cache[ci].hash_b64, (long)unlock_at, (long)expire_at, eb, kb, ib, tb);
+            char *ack = NULL;
+            if (session_send(sock, frame, (size_t)total_len, &tm) == 0 &&
+                session_wait_ack(sock, &ack, &tm) == 0 && ack) {
+                if (strstr(ack, "added successfully")) ok++;
+                else { fprintf(stderr, "ERR server: %s\n", ack); fail++; }
+                free(ack);
+            } else {
+                peer_manager_mark_bad(ip);
+                fprintf(stderr, "ERR session lost at line: %s\n", line);
+                fail++;
+                free(frame);
+                free(eb); free(kb); free(ib); free(tb);
+                free(enc); free(enckey); free(iv); free(tag);
+                break;
+            }
+        }
+        free(frame);
+        free(eb); free(kb); free(ib); free(tb);
+        free(enc); free(enckey); free(iv); free(tag);
+    }
+
+    printf("batch: %d ok, %d failed via %s\n", ok, fail, ip);
+    for (int i = 0; i < ncache; i++) { free(cache[i].arg); EVP_PKEY_free(cache[i].pk); free(cache[i].hash_b64); }
+    free(line);
+    close(sock);
+    return fail ? 1 : 0;
+}

@@ -23,6 +23,7 @@ extern int send_revocation(int argc, char *argv[], int verbose);
 extern int daemon_exec_flag;
 
 extern int send_alert(int argc, char *argv[], int verbose);
+extern int cmd_batch(int argc, char *argv[], int verbose);
 extern int listen_alerts(int argc, char *argv[], int verbose, int execute, int daemon_exec_flag);
 
 /* ══════════════════════════════════════════════════════════════════
@@ -216,6 +217,11 @@ void print_help(const char *program_name)
              "send an encrypted, time-locked message");
     help_sub("use '-' as <message> to read the payload from stdin");
 
+    help_cmd("batch",
+             "send many messages over one connection, read from stdin");
+    help_sub("line format: UNLOCK|EXPIRE|PUBKEY|MESSAGE (message may contain '|')");
+    help_sub("lines starting with # are ignored; exit code is non-zero if any line failed");
+
     help_cmd("listen <mode> [<count>] [pubkey]",
              "subscribe to the message stream");
     help_mode("live",   "active messages (unlock_at ≤ now)");
@@ -375,6 +381,8 @@ int main(int argc, char *argv[]) {
         return generate_rsa_keys(verbose);
     } else if (strcmp(cmd, "send") == 0) {
         return send_alert(argc - optind, argv + optind, verbose);
+    } else if (strcmp(cmd, "batch") == 0) {
+        return cmd_batch(argc - optind, argv + optind, verbose);
     } else if (strcmp(cmd, "listen") == 0) {
         return listen_alerts(argc - optind, argv + optind, verbose, execute, daemon_exec_flag);
     } else if (strcmp(cmd, "revoke") == 0) {
