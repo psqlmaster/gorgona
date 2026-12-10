@@ -60,6 +60,8 @@ typedef struct OutBuffer {
     char *data;
     size_t len;
     size_t pos;
+    time_t expire_at;   /* 0 = no deadline; otherwise the block is dropped
+                           instead of being sent after this timestamp */
     struct OutBuffer *next;
 } OutBuffer;
 
@@ -248,6 +250,7 @@ int alert_cmp_desc(const void *a, const void *b);
 
 /* Out queue */
 void enqueue_message(int sub_index, const char *msg, size_t msg_len);
+void enqueue_message_ttl(int sub_index, const char *msg, size_t msg_len, time_t expire_at);
 void process_out(int sub_index, int sd);
 int has_pending_data(int sub_index);
 void free_out_queue(int sub_index);

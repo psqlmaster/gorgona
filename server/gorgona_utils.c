@@ -733,6 +733,16 @@ static void notify_subscribers_locked(const unsigned char *pubkey_hash, Alert *n
     if (new_alert->text && new_alert->text_len >= 10 && memcmp(new_alert->text, "TOMBSTONE|", 10) == 0) {
         return;
     }
+    /* Never push already-expired alerts to live subscribers: gossip relay
+     * can deliver short-TTL messages after expire_at. History modes last/all
+     * go through storage_snapshot_for_sub and still show them */
+    {
+        uint64_t m_id_gate = get_max_alert_id();
+        time_t cluster_time_gate = (m_id_gate > 0) ? snowflake_to_timestamp(m_id_gate) : time(NULL);
+        if (new_alert->expire_at && new_alert->expire_at <= cluster_time_gate) {
+            return;
+        }
+    }
     char *pubkey_hash_b64 = base64_encode(pubkey_hash, PUBKEY_HASH_LEN);
     char *bt = base64_encode(new_alert->text, new_alert->text_len);
     char *bk = base64_encode(new_alert->encrypted_key, new_alert->encrypted_key_len);
@@ -772,7 +782,9 @@ static void notify_subscribers_locked(const unsigned char *pubkey_hash, Alert *n
                         send_it = true;
                     }
                     if (send_it) {
-                        enqueue_message(j, response, actual_len);
+                        /* Queue-level TTL: never send a block that expired
+                         * while waiting for its turn on the socket */
+                        enqueue_message_ttl(j, response, actual_len, new_alert->expire_at);
                     }
                 }
             }
