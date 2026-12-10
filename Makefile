@@ -19,7 +19,9 @@ DEBUG_LDFLAGS :=
 #OPT_FLAGS := -g -O0 -fsanitize=address
 #DEBUG_LDFLAGS := -fsanitize=address
 CFLAGS  := $(OPT_FLAGS) -std=gnu11 -Wall -pthread -Icommon -Iclient -D_XOPEN_SOURCE=700 -D_POSIX_C_SOURCE=200809L
-LDFLAGS := $(DEBUG_LDFLAGS) -lssl -lcrypto -lm
+# -pthread is required here: with glibc < 2.34 (Astra Linux 1.7) pthread_* lives
+# in a separate libpthread.so that the linker does not pull in from CFLAGS.
+LDFLAGS := $(DEBUG_LDFLAGS) -pthread -lssl -lcrypto -lm
 #
 # Test Environment Flags
 TEST_CFLAGS  := $(CFLAGS) $(shell pkg-config --cflags check 2>/dev/null || echo "")
