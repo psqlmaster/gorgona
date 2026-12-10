@@ -219,6 +219,10 @@ void cleanup_subscriber(int index) {
  * We pack [length:4] + [payload:N] into a single contiguous memory block.
  */
 void enqueue_message(int sub_index, const char *msg, size_t msg_len) {
+    enqueue_message_ttl(sub_index, msg, msg_len, 0);
+}
+
+void enqueue_message_ttl(int sub_index, const char *msg, size_t msg_len, time_t expire_at) {
     if (!msg || msg_len == 0) return;
     /* Never queue for a dead slot: the index may be reused by a new
      * connection and the stale payload would be flushed to it. */
@@ -262,6 +266,7 @@ void enqueue_message(int sub_index, const char *msg, size_t msg_len) {
 
     new_buf->len = total_payload_size;
     new_buf->pos = 0;
+    new_buf->expire_at = expire_at;
     new_buf->next = NULL;
 
     /* 3. Add this SINGLE atomic packet to the outgoing queue */
@@ -288,6 +293,7 @@ void enqueue_text_only(int sub_index, const char *msg, size_t msg_len) {
     memcpy(new_buf->data, msg, msg_len);
     new_buf->len = msg_len;
     new_buf->pos = 0;
+    new_buf->expire_at = 0;
     new_buf->next = NULL;
     if (g_conn.subscribers[sub_index].out_tail) {
         g_conn.subscribers[sub_index].out_tail->next = new_buf;
@@ -315,6 +321,17 @@ static void process_out_locked(int sub_index, int sd) {
     Subscriber *sub = &g_conn.subscribers[sub_index];
 
     while (head) {
+        /* Drop queued pushes that expired while waiting for the socket;
+         * history snapshots filter their own expired entries elsewhere */
+        if (head->expire_at && head->expire_at <= time(NULL)) {
+            OutBuffer *dead = head;
+            g_conn.subscribers[sub_index].out_head = head->next;
+            if (!g_conn.subscribers[sub_index].out_head) g_conn.subscribers[sub_index].out_tail = NULL;
+            free(dead->data);
+            free(dead);
+            head = g_conn.subscribers[sub_index].out_head;
+            continue;
+        }
         ssize_t sent = send(sd, head->data + head->pos, head->len - head->pos, 0);
         if (sent > 0) {
             head->pos += sent;
