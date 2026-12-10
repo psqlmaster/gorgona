@@ -70,6 +70,11 @@ typedef struct MeshNode {
     time_t last_seen;
     time_t penalty_until;       /* The time until the node is “in the bath” */
     int consecutive_fails;      /* Calculator for Exponential Penalty Growth */
+    /* Negative DNS cache: getaddrinfo() is blocking, so a name that does not
+     * resolve must not be retried on every maintenance pass (see
+     * mesh_resolve_node). */
+    time_t last_resolve_try;    /* 0 = never attempted */
+    int resolve_fails;          /* consecutive failed lookups (backoff exp) */
     uint8_t remote_nonce[CHALLENGE_LEN];
 } MeshNode;
 

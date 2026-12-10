@@ -53,23 +53,46 @@ typedef struct {
 static SpeedTracker speed_trackers[CLUSTER_MAX_NODES];
 static bool trackers_initialized = false;
 
+/* Backoff for failed lookups of the same name: 10s, 20s, 40s ... capped.
+ * A dead name must not cost a full resolver timeout on every pass. */
+#define RESOLVE_BACKOFF_BASE 10
+#define RESOLVE_BACKOFF_MAX 300
+
 /**
  * Вспомогательная функция для обновления кэша IP узла.
  * Вызывается при добавлении узла или периодически.
+ *
+ * БЛОКИРУЮЩАЯ: getaddrinfo() может встать на секунды-минуты (resolver
+ * таймауты), поэтому вызывать её можно только из maintenance/connect путей,
+ * но не из разбора входящих кадров. Для непроверяемых имён работает
+ * экспоненциальный бэкофф (см. last_resolve_try / resolve_fails).
  */
 void mesh_resolve_node(MeshNode *n) {
     if (!n || n->addr[0] == '\0') return;
-
-    /* Очищаем старый кэш */
-    memset(n->resolved_ip, 0, sizeof(n->resolved_ip));
 
     /* [FIX] inet_pton ОБЯЗАТЕЛЬНО требует буфер для записи результата */
     struct in_addr tmp_addr;
     if (inet_pton(AF_INET, n->addr, &tmp_addr) == 1) {
         /* Если это IP, просто копируем его в кэш и выходим */
         strncpy(n->resolved_ip, n->addr, sizeof(n->resolved_ip) - 1);
+        n->last_resolve_try = 0;
+        n->resolve_fails = 0;
         return;
     }
+
+    /* Already resolved and fresh enough for our purposes: keep the cache. */
+    if (n->resolved_ip[0] != '\0') return;
+
+    /* Negative cache: skip the lookup while the backoff window is open. */
+    if (n->resolve_fails > 0 && n->last_resolve_try != 0) {
+        int shift = n->resolve_fails - 1;
+        if (shift > 5) shift = 5;   /* 10,20,40,80,160,320 -> capped below */
+        int window = RESOLVE_BACKOFF_BASE << shift;
+        if (window > RESOLVE_BACKOFF_MAX) window = RESOLVE_BACKOFF_MAX;
+        if (time(NULL) - n->last_resolve_try < window) return;
+    }
+
+    n->last_resolve_try = time(NULL);
 
     /* Если это не IP, значит это FQDN (DNS имя) — идем в getaddrinfo */
     struct addrinfo hints, *res;
@@ -83,6 +106,12 @@ void mesh_resolve_node(MeshNode *n) {
                         sizeof(n->resolved_ip), NULL, 0, NI_NUMERICHOST);
         }
         freeaddrinfo(res);
+    }
+
+    if (n->resolved_ip[0] == '\0') {
+        n->resolve_fails++;
+    } else {
+        n->resolve_fails = 0;
     }
 }
 
@@ -117,12 +146,21 @@ void mesh_recalculate_scores() {
     extern int sync_interval;
     static time_t last_dns_retry = 0;
     bool should_retry_dns = (now - last_dns_retry > 10);
+    /* One blocking lookup per pass: this runs from the conn thread main loop
+     * (try_connect_peers) and from mesh_get_best_peer_ip(), so a whole table
+     * of dead names must not stall it for count * resolver_timeout. */
+    bool dns_budget_left = should_retry_dns;
     for (int i = 0; i < cluster_node_count; i++) {
         MeshNode *n = &cluster_nodes[i];
         /* Lazy DNS resolution */
         if (n->resolved_ip[0] == '\0' || n->status == PEER_STATUS_OFFLINE) {
-            if (should_retry_dns) {
+            if (dns_budget_left) {
                 mesh_resolve_node(n);
+                if (n->last_resolve_try == now) dns_budget_left = false;
+                /* A name that turned out to be us is not a peer. */
+                if (n->resolved_ip[0] != '\0' && is_local_ip(n->resolved_ip)) {
+                    n->status = PEER_STATUS_BANNED;
+                }
             }
         }
         /* If the node is offline or stale */
@@ -150,6 +188,22 @@ void mesh_recalculate_scores() {
         n->metrics.gorgona_score = (s_score * WEIGHT_SPEED) + (l_score * WEIGHT_LATENCY) + seed_bonus;
     }
     if (should_retry_dns) last_dns_retry = now;
+}
+
+/* Cached-lookup helper for the hot paths: never calls the resolver, only
+ * uses what mesh_resolve_node() has already put in the table. Returns a
+ * numeric IP string for addr (or an equivalent known entry), NULL if the
+ * name is not resolved yet. */
+static const char *mesh_cached_ip_for_addr(const MeshNode *tbl, int count, const char *addr) {
+    struct in_addr tmp;
+    if (!addr || addr[0] == '\0') return NULL;
+    if (inet_pton(AF_INET, addr, &tmp) == 1) return addr;
+    for (int i = 0; i < count; i++) {
+        if (strcmp(tbl[i].addr, addr) != 0) continue;
+        if (tbl[i].resolved_ip[0] != '\0') return tbl[i].resolved_ip;
+        return NULL;
+    }
+    return NULL;
 }
 
 static void init_speed_trackers(void) {
@@ -370,16 +424,17 @@ void mesh_discover_nodes(const char *payload, const char *sender_ip) {
             token = strtok(NULL, "|");
             continue;
         }
-        /* 2. Resolve the incoming address BEFORE comparing with table */
+        /* 2. NO DNS here: this runs on the receive path of every PEX frame
+         * (client listen loop, server mgmt handler). A blocking getaddrinfo
+         * for an unresolvable name stalls reading the socket for seconds,
+         * the kernel Recv-Q grows and short-TTL alerts reach subscribers
+         * already expired. Match against whatever is cached; unknown names
+         * are resolved lazily by mesh_recalculate_scores(). */
+        const char *cached = mesh_cached_ip_for_addr(cluster_nodes, cluster_node_count, incoming_addr);
         char incoming_resolved[64] = "";
-        struct addrinfo hints, *res;
-        memset(&hints, 0, sizeof(hints));
-        hints.ai_family = AF_INET;
-        hints.ai_socktype = SOCK_STREAM;
-        if (getaddrinfo(incoming_addr, NULL, &hints, &res) == 0) {
-            getnameinfo(res->ai_addr, res->ai_addrlen, incoming_resolved, 
-                        sizeof(incoming_resolved), NULL, 0, NI_NUMERICHOST);
-            freeaddrinfo(res);
+        if (cached) {
+            strncpy(incoming_resolved, cached, sizeof(incoming_resolved) - 1);
+            incoming_resolved[sizeof(incoming_resolved) - 1] = '\0';
         }
         /* 3. Re-check if resolved IP is local */
         if (incoming_resolved[0] != '\0' && is_local_ip(incoming_resolved)) {
@@ -623,20 +678,13 @@ int mesh_load_peers_cache(void) {
         char *addr_str = line;
         int port = atoi(colon + 1);
         if (port <= 0 || port > 65535) continue;
-        /* Resolve */
+        /* No DNS at load time: a cache full of dead names would block the
+         * startup path for count * resolver_timeout. Names are resolved
+         * lazily (one per maintenance pass) after they land in the table. */
         char incoming_resolved[64] = "";
         struct in_addr tmp;
         if (inet_pton(AF_INET, addr_str, &tmp) == 1) {
             strncpy(incoming_resolved, addr_str, sizeof(incoming_resolved) - 1);
-        } else {
-            struct addrinfo hints = {0}, *res = NULL;
-            hints.ai_family = AF_INET;
-            hints.ai_socktype = SOCK_STREAM;
-            if (getaddrinfo(addr_str, NULL, &hints, &res) == 0 && res) {
-                getnameinfo(res->ai_addr, res->ai_addrlen, incoming_resolved,
-                            sizeof(incoming_resolved), NULL, 0, NI_NUMERICHOST);
-                freeaddrinfo(res);
-            }
         }
         if (incoming_resolved[0] && is_local_ip(incoming_resolved))
             continue;
@@ -671,8 +719,6 @@ int mesh_load_peers_cache(void) {
             n->port = port;
             if (incoming_resolved[0])
                 strncpy(n->resolved_ip, incoming_resolved, sizeof(n->resolved_ip) - 1);
-            else
-                mesh_resolve_node(n);
             n->status = PEER_STATUS_OFFLINE;
             n->is_cached = true;
             n->last_seen = time(NULL);
