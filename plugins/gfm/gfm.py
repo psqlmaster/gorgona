@@ -768,7 +768,7 @@ class GFM:
             if "|" in line and not line.startswith(("Server:", "Received", "Alert ID", "Timestamps", "Status:", "Decrypted")):
                 self.process_message(line.strip())
 
-    def auto_rebuild(self, target_master_host, reason_description, set_leader=True):
+    def auto_rebuild(self, target_master_host, reason_description, set_leader=True, force=False):
         """Процедура автоматического запуска ребилда базы (Patroni-style self-healing)"""
         with self.lock:
             if self.is_witness == True or self.rebuild_in_progress == True:
@@ -796,7 +796,7 @@ class GFM:
 
         now_ts = time.time()
         self.rebuild_times = [t for t in self.rebuild_times if now_ts - t < 300]
-        force_full = "full" if len(self.rebuild_times) >= 2 else ""
+        force_full = "full" if (len(self.rebuild_times) >= 2 or force) else ""
         self.rebuild_times.append(now_ts)
 
         self.log("!!! AUTO-REBUILD TRIGGERED !!! Target Master: " + str(target_master_host))
@@ -1049,6 +1049,15 @@ class GFM:
             self.log("Startup gate: starting PG (standby data).")
             self.pg_start_attempts += 1
             subprocess.run(["systemctl", "start", self.pg_service], stderr=subprocess.DEVNULL)
+            # A rewind rejoin racing a fresh promote can leave a WAL-corrupt
+            # dir that never boots; escalate to full basebackup quickly
+            # instead of waiting out the six-attempt desperate path.
+            if self.pg_start_attempts >= 2 and (time.time() - self.last_rebuild_done_ts) < 300:
+                src = self.leader_name or self.best_graph_source()
+                if src:
+                    self.log("PG will not start after recent rebuild: escalating to full")
+                    self.send_event("ESCALATED FULL REBUILD: post-rebuild PG startup failure")
+                    self.auto_rebuild(src, "Post-rebuild PG startup failure", force=True)
             return
 
         if not self.heard_any_leader and (time.time() - self.started_at) < self.startup_gate_grace:
@@ -1196,7 +1205,12 @@ class GFM:
                         _p2 = int(self.pg_port)
                     except (TypeError, ValueError):
                         _p2 = 5432
-                    if not self.is_port_open("127.0.0.1", _p2):
+                    if self.fenced and silence_time < self.election_timeout:
+                        # Quorum is back: the leader is audible on mesh again,
+                        # so isolation ended - rejoin as replica (pg_rewind path).
+                        self.log("Fenced standby hears leader " + str(self.leader_name) + ": rejoining as replica")
+                        self.auto_rebuild(self.leader_name, "Unfence: leader audible after quorum restore")
+                    elif not self.is_port_open("127.0.0.1", _p2):
                         self.failed_replication_checks = 0
                     elif my_lsn_val == 0 or self.is_replication_active() == False:
                         self.failed_replication_checks += 1
