@@ -209,7 +209,7 @@ int send_alert(int argc, char *argv[], int verbose_flag) {
 
     log_event("DEBUG", -1, current_ip, 0, "Transmission: Sending %d bytes", total_len);
     if (session_send(sock, buffer, (size_t)total_len, &tm)) {
-        peer_manager_mark_bad(current_ip);
+        peer_manager_mark_bad_last();
         log_event("ERROR", -1, current_ip, 0, "Transmission failed or server dropped the connection");
         close(sock);
         goto cleanup_all;
@@ -340,7 +340,7 @@ int alert_send_raw(const char *target_pubkey,
     }
 
     if (session_send(sock, buffer, (size_t)total_len, &tm)) {
-        peer_manager_mark_bad(current_ip);
+        peer_manager_mark_bad_last();
         log_event("ERROR", -1, current_ip, 0, "Transmission failed");
         close(sock);
         goto cleanup;
@@ -436,7 +436,7 @@ int send_revocation(int argc, char *argv[], int verbose_flag) {
             free(ack);
         }
     } else {
-        peer_manager_mark_bad(current_ip);
+        peer_manager_mark_bad_last();
     }
 
     close(sock);
@@ -542,7 +542,7 @@ int cmd_batch(int argc, char *argv[], int verbose_flag) {
                 else { fprintf(stderr, "ERR server: %s\n", ack); fail++; }
                 free(ack);
             } else {
-                peer_manager_mark_bad(ip);
+                peer_manager_mark_bad_last();
                 fprintf(stderr, "ERR session lost at line: %s\n", line);
                 fail++;
                 free(frame);
