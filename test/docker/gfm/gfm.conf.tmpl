@@ -1,0 +1,36 @@
+[cluster]
+my_pub_hash = {{PUB_HASH}}
+# Min reliable topology: 3 voting members (see plugins/gfm/gfm.conf comments).
+quorum_total_nodes = {{QUORUM_TOTAL}}
+cluster_id = gfmtest
+node_address = {{NODE}}
+quorum_nodes = {{QUORUM_NODES}}
+
+[postgresql]
+service_name = postgresql@{{PG_MAJOR}}-main
+pg_version = {{PG_MAJOR}}
+pg_instance_name = main
+port = 5432
+
+[timings]
+heartbeat_interval = 6
+max_missing_heartbeats = 5
+monitor_interval = 60
+# 30 а не 10: gorgonad периодически блокирует исходящие пуши на время
+# gossip-синхронизации (~10с, общий SRV_LOCK - отдельный баг ядра).
+# С TTL=10 читатель ловит "Alert has expired" на границе; с 30 пульс
+# переживает столл. На electation_timeout не влияет.
+heartbeat_ttl = 120
+startup_gate_grace = 70
+event_ttl = 86400
+default_ttl = 3600
+
+[paths]
+base_dir = /etc/gorgona
+gorgona_bin = /usr/local/bin/gorgona
+psql_bin = /usr/bin/psql
+pg_ctl_bin = /usr/bin/pg_ctlcluster
+rebuild_script = /usr/local/bin/gfm_rebuild.sh
+# Каталог данных PG: включает startup gate (этап 2.5b). Без него гейт выключен.
+pg_data = /var/lib/postgresql/{{PG_MAJOR}}/main
+pg_controldata = /usr/lib/postgresql/{{PG_MAJOR}}/bin/pg_controldata

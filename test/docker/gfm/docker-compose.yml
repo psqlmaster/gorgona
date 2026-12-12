@@ -1,0 +1,78 @@
+# Five gfm nodes: each container runs gorgonad + PostgreSQL + gfm.py and knows
+# the other four only by DNS name (like the Kubernetes HA case). Mesh ports are
+# published as 17871..17875 so the stand does not clash with the plain mesh
+# testbed (17771..17775) or the production gorgonad (7777) on the same host.
+# PG stays inside the docker network: probe it via docker compose exec.
+name: gorgona-gfm-test
+
+x-node: &node
+    build:
+      context: ../../..
+      dockerfile: test/docker/gfm/Dockerfile.gfm
+      args: { SERVER_VER: "${SERVER_VER:-0.0.0}", PG_MAJOR: "${PG_MAJOR:-19}" }
+    environment:
+      GORGONA_SHARDS: "${SHARDS:-1}"
+      PG_MAJOR: "${PG_MAJOR:-19}"
+      QUORUM_TOTAL: "${QUORUM_TOTAL:-3}"
+    volumes:
+      - ./gorgonad.conf:/etc/gorgona/gorgonad.conf:ro
+      - ./client.conf:/etc/gorgona/gorgona.conf:ro
+      - ../../../plugins/gfm/gfm.py:/usr/local/bin/gfm.py:ro
+      - ../../../plugins/gfm/gfm_rebuild.sh:/usr/local/bin/gfm_rebuild.sh:ro
+      - ./gfm.conf.tmpl:/opt/gfm/gfm.conf.tmpl:ro
+      - ./entrypoint.sh:/usr/local/bin/entrypoint.sh:ro
+      - ./init_pg.sh:/usr/local/bin/init_pg.sh:ro
+      - ./systemctl:/usr/local/bin/systemctl:ro
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+
+services:
+  node-a:
+    <<: *node
+    hostname: node-a
+    ports: ["17871:7777"]
+    volumes:
+      - ./gorgonad.conf:/etc/gorgona/gorgonad.conf:ro
+      - ./client.conf:/etc/gorgona/gorgona.conf:ro
+      - ../../../plugins/gfm/gfm.py:/usr/local/bin/gfm.py:ro
+      - ../../../plugins/gfm/gfm_rebuild.sh:/usr/local/bin/gfm_rebuild.sh:ro
+      - ./gfm.conf.tmpl:/opt/gfm/gfm.conf.tmpl:ro
+      - ./entrypoint.sh:/usr/local/bin/entrypoint.sh:ro
+      - ./init_pg.sh:/usr/local/bin/init_pg.sh:ro
+      - ./systemctl:/usr/local/bin/systemctl:ro
+      - pg-data-a:/var/lib/postgresql
+  node-b:
+    <<: *node
+    hostname: node-b
+    ports: ["17872:7777"]
+    volumes:
+      - ./gorgonad.conf:/etc/gorgona/gorgonad.conf:ro
+      - ./client.conf:/etc/gorgona/gorgona.conf:ro
+      - ../../../plugins/gfm/gfm.py:/usr/local/bin/gfm.py:ro
+      - ../../../plugins/gfm/gfm_rebuild.sh:/usr/local/bin/gfm_rebuild.sh:ro
+      - ./gfm.conf.tmpl:/opt/gfm/gfm.conf.tmpl:ro
+      - ./entrypoint.sh:/usr/local/bin/entrypoint.sh:ro
+      - ./init_pg.sh:/usr/local/bin/init_pg.sh:ro
+      - ./systemctl:/usr/local/bin/systemctl:ro
+      - pg-data-b:/var/lib/postgresql
+  node-c:
+    <<: *node
+    hostname: node-c
+    ports: ["17873:7777"]
+    volumes:
+      - ./gorgonad.conf:/etc/gorgona/gorgonad.conf:ro
+      - ./client.conf:/etc/gorgona/gorgona.conf:ro
+      - ../../../plugins/gfm/gfm.py:/usr/local/bin/gfm.py:ro
+      - ../../../plugins/gfm/gfm_rebuild.sh:/usr/local/bin/gfm_rebuild.sh:ro
+      - ./gfm.conf.tmpl:/opt/gfm/gfm.conf.tmpl:ro
+      - ./entrypoint.sh:/usr/local/bin/entrypoint.sh:ro
+      - ./init_pg.sh:/usr/local/bin/init_pg.sh:ro
+      - ./systemctl:/usr/local/bin/systemctl:ro
+      - pg-data-c:/var/lib/postgresql
+
+volumes:
+  pg-data-a:
+  pg-data-b:
+  pg-data-c:
