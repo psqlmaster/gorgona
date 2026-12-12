@@ -929,7 +929,14 @@ void rotate_log() {
         if (new_log) {
             log_file = new_log;
             setvbuf(log_file, NULL, _IOLBF, 0);
-            log_event("INFO", -1, NULL, 0, "Log rotated internally. Limit: %zu MB", max_log_size / (1024*1024));
+            /* Direct write: our caller (log_event) already holds the log lock,
+             * re-entering it deadlocks the non-recursive mutex */
+            char ts[32];
+            struct tm tm_now;
+            gmtime_r(&now, &tm_now);
+            strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S UTC", &tm_now);
+            fprintf(log_file, "%s [INFO] Log rotated internally. Limit: %zu MB\n",
+                    ts, max_log_size / (1024*1024));
         } else {
             log_file = stdout;
             fprintf(stderr, "CRITICAL: Failed to reopen log file after rotation!\n");
@@ -1154,8 +1161,12 @@ void run_global_maintenance(void) {
             /* Проверка таймаута ноды по системному времени */
             if (cluster_nodes[n].status == PEER_STATUS_AUTHENTICATED && cluster_nodes[n].last_seen > (now - 300)) {
                 if (p_len < (int)sizeof(pex_payload) - 64) {
+                    /* Advertise the resolved address when known: consumers
+                     * without DNS for our names can still reach the node */
+                    const char *adv = cluster_nodes[n].resolved_ip[0] != '\0'
+                                      ? cluster_nodes[n].resolved_ip : cluster_nodes[n].addr;
                     p_len += snprintf(pex_payload + p_len, sizeof(pex_payload) - p_len,
-                                     "%s:%d|", cluster_nodes[n].addr, cluster_nodes[n].port);
+                                     "%s:%d|", adv, cluster_nodes[n].port);
                     neighbors_count++;
                 }
             }
@@ -1210,9 +1221,22 @@ void run_global_maintenance(void) {
         mesh_save_peers_cache();
         last_cache_dump = now;
     }
-    /* Периодический аудит цепочек у активного пира */
+    /* One-shot chain syncs armed at peer AUTH, drained here so the
+     * handlers never take shard locks. */
+    for (int i = 0; i < max_clients; i++) {
+        srv_enter();
+        bool want = g_conn.client_sockets[i] > 0 &&
+            g_conn.subscribers[i].type == SUB_TYPE_PEER &&
+            g_conn.subscribers[i].auth_state == AUTH_OK &&
+            g_conn.subscribers[i].chain_sync_pending;
+        srv_leave();
+        if (want) mesh_request_chain_sync(i);
+    }
+    /* Periodic chain audit; follows sync_interval unless configured */
+    int audit_sec = chain_audit_interval > 0 ? chain_audit_interval
+                                             : (sync_interval * 2 < 10 ? 10 : sync_interval * 2);
     static time_t last_periodic_chain_sync = 0;
-    if (now - last_periodic_chain_sync >= 60) {
+    if (now - last_periodic_chain_sync >= audit_sec) {
         last_periodic_chain_sync = now;
         for (int i = 0; i < max_clients; i++) {
             srv_enter();
@@ -1223,11 +1247,17 @@ void run_global_maintenance(void) {
             if (want) mesh_request_chain_sync(i);   /* self-locking */
         }
     }
+    /* Drop stale per-peer sync flags */
     srv_enter();
-    if (chain_sync_in_progress && (time(NULL) - chain_sync_started_at > 120)) {
-        chain_sync_in_progress = false;
-        chain_sync_owner_fd = -1;
-        if (verbose) log_event("DEBUG", -1, NULL, 0, "Chain sync flag reset by timeout");
+    time_t timeout_now = time(NULL);
+    for (int i = 0; i < max_clients; i++) {
+        Subscriber *s = &g_conn.subscribers[i];
+        if (s->chain_sync_active &&
+            (timeout_now - s->chain_sync_started_at > CHAIN_SYNC_TIMEOUT_SEC)) {
+            s->chain_sync_active = false;
+            if (verbose) log_event("DEBUG", -1, NULL, 0,
+                                   "Chain sync flag reset by timeout slot=%d", i);
+        }
     }
     srv_leave();
 }

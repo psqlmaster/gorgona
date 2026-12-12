@@ -37,6 +37,7 @@ int port;
 int sync_interval = DEFAULT_SYNC_INTERVAL;
 int vacuum_threshold = DEFAULT_VACUUM_THRESHOLD;
 int vacuum_check_interval = DEFAULT_VACUUM_CHECK_INTERVAL;
+int chain_audit_interval = DEFAULT_CHAIN_AUDIT_INTERVAL;
 
 /**
  * Graceful shutdown work, executed from the main loop context (never from
@@ -281,6 +282,7 @@ void print_server_help(const char *program_name)
     printf("\n    %s[replication]%s\n", H_MAG, H_RST);
     help_kv("sync_psk",      "<key>",          "# P2P cluster key for Layer 2 AES-256-GCM (reloadable)");
     help_kv("sync_interval", "<sec>",          "# mesh maintenance & gossip frequency in sec (reloadable)");
+    help_kv("chain_audit_interval", "<sec>",   "# peer chain-tip reconciliation period; 0 = auto max(sync_interval*2,10)s (reloadable)");
     help_kv("peer",          "<IP|FQDN:PORT>", "# seed node address, IP or DNS (repeatable, reloadable)");
 
     /* ── diagnostic commands ────────────────────────────────────── */
@@ -352,18 +354,20 @@ int main(int argc, char *argv[]) {
 
 
     /* Load configuration */
-    int max_alerts_config, max_clients_config, vacuum_threshold_config, sync_interval_tmp, max_ttl_config, vacuum_check_interval_config;
+    int max_alerts_config, max_clients_config, vacuum_threshold_config, sync_interval_tmp, max_ttl_config, vacuum_check_interval_config, chain_audit_interval_config;
     size_t max_message_size_config, max_log_size_config;
     int use_disk_db_config;
 
     read_config(config_path, &port, &max_alerts_config, &max_clients_config, &max_log_size_config,
-                log_level, &max_message_size_config, &use_disk_db_config, &vacuum_threshold_config, &sync_interval_tmp, &max_ttl_config, &vacuum_check_interval_config);
+                log_level, &max_message_size_config, &use_disk_db_config, &vacuum_threshold_config, &sync_interval_tmp, &max_ttl_config, &vacuum_check_interval_config,
+                &chain_audit_interval_config);
 
     sync_interval = sync_interval_tmp;
     max_alerts = max_alerts_config;
     max_alert_ttl = max_ttl_config;
     vacuum_threshold = vacuum_threshold_config;
     vacuum_check_interval = vacuum_check_interval_config;
+    chain_audit_interval = chain_audit_interval_config;
     /* Slot pool ceiling: config value, bounded by RLIMIT_NOFILE reserve. */
     int hard_cap = MAX_CLIENTS;
     struct rlimit rl;

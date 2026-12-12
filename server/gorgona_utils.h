@@ -50,10 +50,8 @@ typedef struct Recipient Recipient;
 extern int max_alerts;
 extern int vacuum_threshold;
 extern int max_alert_ttl;
-/* Chain sync guard (anti-storm) */
-extern bool chain_sync_in_progress;
-extern time_t chain_sync_started_at;
-extern int    chain_sync_owner_fd;
+/* Per-peer chain sync one-shot timeout (anti-storm) */
+#define CHAIN_SYNC_TIMEOUT_SEC 90
 
 /* Structure for outgoing buffer list (linked list for queue) */
 typedef struct OutBuffer {
@@ -76,6 +74,11 @@ typedef struct {
     int type;              /* SUB_TYPE_CLIENT или SUB_TYPE_PEER */
     int auth_state;        /* PSK verification status */
     uint64_t last_repl_id; /* The last ID that this peer confirmed */
+    /* Per-peer chain sync state: one sync per socket; AUTH arms a
+     * one-shot the maintenance loop drains. */
+    bool chain_sync_active;
+    time_t chain_sync_started_at;
+    bool chain_sync_pending;
     OutBuffer *out_head;
     OutBuffer *out_tail;
         enum { READ_LEN, READ_MSG } read_state;
@@ -214,6 +217,7 @@ extern MeshCtx g_mesh;
 
 extern char sync_psk[64];
 extern int sync_interval;
+extern int chain_audit_interval; /* 0 = auto: max(sync_interval*2, 10) */
 
 /* Function declarations */
 void trim_string(char *str);
