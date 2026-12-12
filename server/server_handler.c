@@ -149,11 +149,6 @@ void cleanup_subscriber(int index) {
     log_event("DEBUG", sd, g_conn.subscribers[index].ip_address, g_conn.subscribers[index].port,
               "cleanup_subscriber: type=%d auth=%d",
               g_conn.subscribers[index].type, g_conn.subscribers[index].auth_state);
-    /* если оффлайн ушел пир, с которым шел синк > снимаем блокировку! */
-    if (sd == chain_sync_owner_fd) {
-        chain_sync_in_progress = false;
-        chain_sync_owner_fd = -1;
-    }
     Subscriber *sub = &g_conn.subscribers[index];
     /* We synchronize the port before the structure is used */
     if (sub->node_ptr && sub->node_ptr->port > 0) {
@@ -200,6 +195,10 @@ void cleanup_subscriber(int index) {
     g_conn.subscribers[index].type = SUB_TYPE_CLIENT;
     g_conn.subscribers[index].auth_state = AUTH_NONE;
     g_conn.subscribers[index].last_repl_id = 0;
+    g_conn.subscribers[index].chain_sync_active = false;
+    g_conn.subscribers[index].chain_sync_started_at = 0;
+    g_conn.subscribers[index].chain_sync_pending = false;
+    sync_antiflood_reset(index);
     g_conn.subscribers[index].mode = 0;
     g_conn.subscribers[index].pubkey_hash[0] = '\0';
     g_conn.subscribers[index].close_after_send = false;
@@ -510,6 +509,9 @@ void try_connect_peers() {
                     sub->port = node->port;
                     sub->type = SUB_TYPE_PEER;
                     sub->auth_state = AUTH_SENT;
+                    sub->chain_sync_active = false;
+                    sub->chain_sync_started_at = 0;
+                    sub->chain_sync_pending = false;
                     sub->node_ptr = node;
                     node->status = PEER_STATUS_HANDSHAKE;
                     char auth_msg[256];
@@ -805,17 +807,19 @@ static void handle_text_line(int i, Subscriber *sub, int sd) {
                                             enqueue_text_only(i, "Error: Unauthorized\n", 19);
                                         } else {
                                             int triggered = 0;
-                                            /* Reset the lock flags and force a sync with all peers */
-                                            chain_sync_in_progress = false;
-                                            chain_sync_owner_fd = -1;
+                                            /* Arm a one-shot sync for every peer; the
+                                             * maintenance loop performs the requests. */
+                                            srv_enter();
                                             for (int p = 0; p < max_clients; p++) {
                                                 if (g_conn.client_sockets[p] > 0 && 
                                                     g_conn.subscribers[p].type == SUB_TYPE_PEER && 
                                                     g_conn.subscribers[p].auth_state == AUTH_OK) {
-                                                    mesh_request_chain_sync(p);
+                                                    g_conn.subscribers[p].chain_sync_active = false;
+                                                    g_conn.subscribers[p].chain_sync_pending = true;
                                                     triggered++;
                                                 }
                                             }
+                                            srv_leave();
                                             char sync_resp[128];
                                             int r_len = snprintf(sync_resp, sizeof(sync_resp), 
                                                 "OK: Chain audit and synchronization triggered across %d peers\n", triggered);
@@ -1267,23 +1271,25 @@ void run_server(int server_fd) {
             int    old_max_alert_ttl     = max_alert_ttl;
             int    old_max_clients       = max_clients;
             int old_vacuum_check_interval = vacuum_check_interval;
+            int old_chain_audit_interval  = chain_audit_interval;
             size_t old_max_log_size      = max_log_size;
             size_t old_max_message_size  = max_message_size;
             char   old_log_level[32];
             strncpy(old_log_level, log_level, sizeof(old_log_level) - 1);
             old_log_level[sizeof(old_log_level) - 1] = '\0';
 
-            int p_tmp, ma_tmp, mc_tmp, vt_tmp, si_tmp, ttl_tmp, db_tmp, vci_tmp;
+            int p_tmp, ma_tmp, mc_tmp, vt_tmp, si_tmp, ttl_tmp, db_tmp, vci_tmp, cai_tmp;
             size_t mls_tmp, mms_tmp;
             char lvl_tmp[32];
 
             read_config(config_file_path, &p_tmp, &ma_tmp, &mc_tmp, &mls_tmp, lvl_tmp,
-                        &mms_tmp, &db_tmp, &vt_tmp, &si_tmp, &ttl_tmp, &vci_tmp);
+                        &mms_tmp, &db_tmp, &vt_tmp, &si_tmp, &ttl_tmp, &vci_tmp, &cai_tmp);
 
             max_alerts       = ma_tmp;
             sync_interval    = si_tmp;
             vacuum_threshold = vt_tmp;
-            vacuum_check_interval = vci_tmp; 
+            vacuum_check_interval = vci_tmp;
+            chain_audit_interval = cai_tmp;
             max_alert_ttl    = ttl_tmp;
             max_log_size     = mls_tmp;
             max_message_size = mms_tmp;
@@ -1345,6 +1351,8 @@ void run_server(int server_fd) {
                 log_event("INFO", -1, NULL, 0, "  log_level: %s -> %s", old_log_level, log_level);
             if (old_vacuum_check_interval != vacuum_check_interval)
                 log_event("INFO", -1, NULL, 0, "  vacuum_check_interval: %d -> %d sec", old_vacuum_check_interval, vacuum_check_interval);
+            if (old_chain_audit_interval != chain_audit_interval)
+                log_event("INFO", -1, NULL, 0, "  chain_audit_interval: %d -> %d sec", old_chain_audit_interval, chain_audit_interval);
 
             log_event("INFO", -1, NULL, 0,
                       "Configuration reloaded. max_message_size=%zu MB, max_clients=%d, "
@@ -1520,6 +1528,9 @@ void run_server(int server_fd) {
                         g_conn.subscribers[i].type = SUB_TYPE_CLIENT;
                         g_conn.subscribers[i].auth_state = AUTH_NONE;
                         g_conn.subscribers[i].last_repl_id = 0;
+                        g_conn.subscribers[i].chain_sync_active = false;
+                        g_conn.subscribers[i].chain_sync_started_at = 0;
+                        g_conn.subscribers[i].chain_sync_pending = false;
                         g_conn.subscribers[i].pubkey_hash[0] = '\0';
                         g_conn.subscribers[i].close_after_send = false;
 
