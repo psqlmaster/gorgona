@@ -16,11 +16,28 @@
 #include "alert_db.h"
 #include "snowflake.h"
 
-/* === Защита от параллельных Full/Range Sync === */
-bool chain_sync_in_progress = false;
-time_t chain_sync_started_at = 0;
-int    chain_sync_owner_fd   = -1;   /* fd пира, с которым сейчас идёт синк */
-                                            //
+
+static void chain_sync_done_peer(int i);
+
+/* SYNC anti-flood state, one entry per socket slot; cleared when the
+ * slot dies so a reconnecting peer is not muted by its predecessor. */
+static uint64_t *last_sync_id = NULL;
+static time_t *last_sync_time = NULL;
+
+void sync_antiflood_reset(int slot) {
+    if (last_sync_id && slot >= 0 && slot < g_conn.capacity) {
+        last_sync_id[slot] = 0;
+        last_sync_time[slot] = 0;
+    }
+}
+
+/* Remember the live socket address for a name-keyed entry so PEX can
+ * advertise something reachable even before lazy DNS fills resolved_ip */
+static void mesh_note_ip(MeshNode *n, const char *ip) {
+    if (n && ip && n->resolved_ip[0] == '\0' && strchr(ip, '.') && strcmp(n->addr, ip) != 0)
+        snprintf(n->resolved_ip, sizeof(n->resolved_ip), "%s", ip);
+}
+
 /* When an authorization packet (AUTH or AUTH_SUCCESS) arrives, we need to find the best entry in the table for that IP address */
 MeshNode* mesh_find_and_merge(const char *ip) {
     int best_idx = -1;
@@ -52,10 +69,13 @@ MeshNode* mesh_find_and_merge(const char *ip) {
             cluster_nodes[best_idx].status = PEER_STATUS_BANNED;
             cluster_nodes[best_idx].metrics.gorgona_score = -1.0;
         }
+        mesh_note_ip(&cluster_nodes[seed_idx], ip);
         return &cluster_nodes[seed_idx];
     }
-    if (best_idx != -1)
+    if (best_idx != -1) {
+        mesh_note_ip(&cluster_nodes[best_idx], ip);
         return &cluster_nodes[best_idx];
+    }
     return NULL;
 }
 
@@ -247,11 +267,7 @@ static void process_sync_range(int i, char *buffer) {
         if (verbose) log_event("DEBUG", -1, NULL, 0, "Range Sync: Sent %d alerts after ID %" PRIu64, sent, start_id);
     }
     free(raw_hash); free(rest);
-    /* Синхронизация закончилась */
-    if (g_conn.subscribers[i].sock == chain_sync_owner_fd) {
-        chain_sync_in_progress = false;
-        chain_sync_owner_fd = -1;
-    }
+    chain_sync_done_peer(i);
 }
 
 /**
@@ -271,36 +287,36 @@ static void process_sync_rec(int i, char *buffer) {
         }
     }
     free(raw_hash);
-    /* Синхронизация закончилась */
-    if (g_conn.subscribers[i].sock == chain_sync_owner_fd) {
-        chain_sync_in_progress = false;
-        chain_sync_owner_fd = -1;
-    }
+    chain_sync_done_peer(i);
+}
+
+/* Clear the per-peer sync flag once an exchange with this peer completed */
+static void chain_sync_done_peer(int i) {
+    srv_enter();
+    g_conn.subscribers[i].chain_sync_active = false;
+    srv_leave();
 }
 
 void mesh_request_chain_sync(int sub_index) {
     time_t now = time(NULL);
-    /* Глобальный cooldown = sync_interval / 2 (но не меньше 10 сек) */
-    int cooldown = sync_interval / 2;
-    if (cooldown < 10) cooldown = 10;
-    if (chain_sync_in_progress) {
-        /* Уже идёт синхронизация с другим пиром не начинаем новую */
-        if (now - chain_sync_started_at < 90) {  // safety timeout 90 сек
-            return;
-        }
-        /* Зависший флаг — сбрасываем */
-        chain_sync_in_progress = false;
-        chain_sync_owner_fd = -1;
-    }
-    static time_t last_global_request = 0;
-    if (now - last_global_request < cooldown) {
+    srv_enter();
+    Subscriber *live = &g_conn.subscribers[sub_index];
+    if (live->sock <= 0 || live->auth_state != AUTH_OK) {
+        srv_leave();
         return;
     }
-    last_global_request = now;
-    srv_enter();
-    chain_sync_in_progress = true;
-    chain_sync_started_at  = now;
-    chain_sync_owner_fd    = g_conn.subscribers[sub_index].sock;
+    live->chain_sync_pending = false;
+    /* Sync with this peer is still running: skip until it finishes or times out */
+    if (live->chain_sync_active && (now - live->chain_sync_started_at < CHAIN_SYNC_TIMEOUT_SEC)) {
+        srv_leave();
+        return;
+    }
+    /* An empty node sends only SYNC|0 and the donor answers with a plain
+     * REPL dump that carries no completion marker, so do not arm the flag. */
+    if (storage_total_recipients() > 0) {
+        live->chain_sync_active = true;
+        live->chain_sync_started_at = now;
+    }
     srv_leave();
     for (int sh = 0; sh < g_num_shards; sh++) {
     shard_lock(sh);
@@ -630,20 +646,16 @@ static void process_auth(int i, char *buffer) {
                     sub->node_ptr->port = peer_port;
                 }
             }
+            mesh_note_ip(sub->node_ptr, sub->ip_address);
 
             if (peer_max_ttl != max_alert_ttl) {
                 log_event("INFO", sub->sock, sub->ip_address, sub->port, 
                           "Policy Notice: Peer TTL (%d) differs from Local TTL (%d)", 
                           peer_max_ttl, max_alert_ttl);
             }
-            /* Запускаем chain sync только если сейчас никто не синкается.
-               Первый пир из конфига всегда имеет приоритет (нет дополнительной задержки). */
-            if (!chain_sync_in_progress) {
-                mesh_request_chain_sync(i);
-            } else if (verbose) {
-                log_event("DEBUG", sub->sock, sub->ip_address, sub->port,
-                          "Chain sync skipped — already in progress with another peer");
-            }
+            /* Arm a one-shot chain sync for this socket; the maintenance
+             * loop runs it outside of the handler. */
+            sub->chain_sync_pending = true;
         }
         
         sub->auth_state = AUTH_OK;
@@ -822,8 +834,6 @@ static void process_sync(int i, char *buffer) {
     if (sub->auth_state != AUTH_OK) return;
     uint64_t last_id = strtoull(buffer + 5, NULL, 10);
     /* [FIX] Защита от дублирования SYNC-запросов (Anti-Flood) */
-    static uint64_t *last_sync_id = NULL;
-    static time_t *last_sync_time = NULL;
     if (!last_sync_id) {
         last_sync_id  = calloc(g_conn.capacity, sizeof(uint64_t));
         last_sync_time = calloc(g_conn.capacity, sizeof(time_t));
@@ -1165,10 +1175,7 @@ static void process_sync_chain(int i, char *buffer) {
             }
             if (!count_mismatch) {
                 /* Полное совпадение — считаем синхронным */
-                if (g_conn.subscribers[i].sock == chain_sync_owner_fd) {
-                    chain_sync_in_progress = false;
-                    chain_sync_owner_fd = -1;
-                }
+                chain_sync_done_peer(i);
                 free(raw_hash);
                 free(rest);
                 return;
@@ -1197,10 +1204,7 @@ static void process_sync_chain(int i, char *buffer) {
                 }
             }
             if (sent_gap > 0) {
-                if (g_conn.subscribers[i].sock == chain_sync_owner_fd) {
-                    chain_sync_in_progress = false;
-                    chain_sync_owner_fd = -1;
-                }
+                chain_sync_done_peer(i);
                 free(raw_hash);
                 free(rest);
                 return;
@@ -1276,16 +1280,9 @@ void handle_command(int sub_index, char *buffer) {
             g_conn.subscribers[sub_index].node_ptr = best;
             sub->node_ptr = best;
         }
+        g_conn.subscribers[sub_index].chain_sync_pending = true;
         srv_leave();
-        /* Запускаем chain sync только если сейчас никто не синкается.
-           Первый пир из конфига всегда имеет приоритет (нет дополнительной задержки). */
-        if (!chain_sync_in_progress) {
-            mesh_request_chain_sync(sub_index);
-        } else if (verbose) {
-            log_event("DEBUG", sub->sock, sub->ip_address, sub->port,
-                      "Chain sync skipped — already in progress with another peer");
-        }
-        return; 
+        return;
     }
     
     if (strcmp(buffer, "AUTH_FAILED") == 0) {
