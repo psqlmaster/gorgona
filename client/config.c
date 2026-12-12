@@ -157,6 +157,7 @@ void read_config(const char *config_path, Config *config, int verbose) {
     }
     config->server_port = DEFAULT_SERVER_PORT;
     config->exec_count = 0;
+    config->static_peer_count = 0;
 
     strncpy(gorgona_data_dir, DEFAULT_DATA_DIR, sizeof(gorgona_data_dir) - 1);
     gorgona_data_dir[sizeof(gorgona_data_dir) - 1] = '\0';
@@ -249,6 +250,21 @@ void read_config(const char *config_path, Config *config, int verbose) {
             }
             else if (strcmp(key, "port") == 0) {
                 config->server_port = atoi(value);
+            }
+            else if (strcmp(key, "peers") == 0 || strcmp(key, "peer") == 0) {
+                /* "peer" adds one entry per line, "peers" takes a comma list;
+                 * both are repeatable and append to the same static table */
+                char *peer_tok = strtok(value, ",");
+                while (peer_tok && config->static_peer_count < MAX_STATIC_PEERS) {
+                    char *entry = trim_spaces(peer_tok);
+                    if (*entry && strchr(entry, ':')) {
+                        strncpy(config->static_peers[config->static_peer_count], entry,
+                                sizeof(config->static_peers[0]) - 1);
+                        config->static_peers[config->static_peer_count][sizeof(config->static_peers[0]) - 1] = '\0';
+                        config->static_peer_count++;
+                    }
+                    peer_tok = strtok(NULL, ",");
+                }
             }
             else if (strcmp(key, "sync_psk") == 0) {
                 strncpy(config->sync_psk, value, sizeof(config->sync_psk) - 1);
@@ -353,7 +369,7 @@ int connect_with_timeout(const char *ip, int port, int timeout_ms) {
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_port = htons(port);
-    inet_pton(AF_INET, ip, &addr.sin_addr);
+    if (inet_pton(AF_INET, ip, &addr.sin_addr) != 1) { close(sock); return -1; }
     int flags = fcntl(sock, F_GETFL, 0);
     fcntl(sock, F_SETFL, flags | O_NONBLOCK);
     int res = connect(sock, (struct sockaddr *)&addr, sizeof(addr));

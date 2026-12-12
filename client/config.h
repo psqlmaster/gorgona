@@ -13,6 +13,7 @@ All rights reserved.
 #define DEFAULT_SERVER_IP ""
 #define DEFAULT_SERVER_PORT 7777
 #define MAX_EXEC_COMMANDS 100
+#define MAX_STATIC_PEERS 32
 #define DEFAULT_CONFIG_FILE "/etc/gorgona/gorgona.conf"
 
 extern char config_file_path[512];
@@ -30,6 +31,9 @@ typedef struct {
     ExecCommand exec_commands[MAX_EXEC_COMMANDS];
     int exec_count;
     char sync_psk[64];
+    /* Static fallback nodes "ip:port" for failover when PEX is unusable */
+    char static_peers[MAX_STATIC_PEERS][64];
+    int static_peer_count;
 } Config;
 
 typedef struct sync_config {

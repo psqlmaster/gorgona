@@ -73,7 +73,7 @@ int session_open(Config *config, char *ip_out, size_t ip_len, SessionTimers *tm)
         uint32_t al_net = htonl(al);
         if (send(sock, &al_net, 4, MSG_NOSIGNAL) != 4 ||
             send(sock, auth_req, al, MSG_NOSIGNAL) != al) {
-            peer_manager_mark_bad(ip);
+            peer_manager_mark_bad_last();
             close(sock);
             return -1;
         }
@@ -82,7 +82,7 @@ int session_open(Config *config, char *ip_out, size_t ip_len, SessionTimers *tm)
             if (strstr(resp, "Error:")) {
                 log_event("ERROR", -1, ip, 0, "Auth Error: %s", resp);
                 free(resp);
-                peer_manager_mark_bad(ip);
+                peer_manager_mark_bad_last();
                 close(sock);
                 return -1;
             }

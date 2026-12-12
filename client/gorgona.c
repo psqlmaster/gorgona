@@ -248,6 +248,8 @@ void print_help(const char *program_name)
     printf("\n    %s[server]%s\n", H_MAG, H_RST);
     help_kv("ip",        "46.138.247.148",     "(example)");
     help_kv("port",      "7777",               "(example)");
+    help_kv("peer",      "ip:port",            "# static failover node, one per line (repeatable)");
+    help_kv("peers",     "ip:port, ip:port",   "# same list, comma-separated (repeatable)");
     help_kv("sync_psk",  "<shared secret>",    "# optional, enables layer-2 mesh");
     help_kv("data_dir",  "/var/lib/gorgona",   NULL);
     help_kv("conf_dir",  "/etc/gorgona",       NULL);

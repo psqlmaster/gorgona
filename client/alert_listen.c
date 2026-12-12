@@ -433,6 +433,22 @@ static void reap_children(int verbose) {
     }
 }
 
+static volatile sig_atomic_t listen_shutdown = 0;
+static void listen_signal_handler(int sig) { (void)sig; listen_shutdown = 1; }
+
+/* Kernel-level liveness probe: a hung node surfaces as a recv error
+ * in ~11s instead of waiting for the periodic resubmit. */
+static void enable_keepalive(int fd) {
+    int on = 1;
+    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof on);
+#ifdef TCP_KEEPIDLE
+    int idle = 5, intvl = 2, cnt = 2;
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof idle);
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof intvl);
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof cnt);
+#endif
+}
+
 /**
  * Removes the alert from the local queue (client memory).
  * Called when the server sends a REVOKE command.
@@ -914,7 +930,8 @@ int listen_alerts(int argc, char *argv[], int verbose, int execute, int daemon_e
     client_history_init(); 
     
     /* Connection management variables */
-    int periodic_reconnect_sec = (strcmp(mode, "last") == 0 || strcmp(mode, "single") == 0) ? 10 : 1800;
+    /* Short resubmit period bounds failover latency to a dead-but-not-reset node */
+    int periodic_reconnect_sec = (strcmp(mode, "last") == 0 || strcmp(mode, "single") == 0) ? 10 : 60;
     int should_reconnect = (strcmp(mode, "last") != 0 && strcmp(mode, "single") != 0);
     int consecutive_failures = 0;
     char **key_hashes = NULL;
@@ -922,8 +939,15 @@ int listen_alerts(int argc, char *argv[], int verbose, int execute, int daemon_e
     const int MAX_BACKOFF_CAP_MS = 60000;   /* 60 seconds */
     const int MAX_FAILURES_CAP    = 16;     /* 2^16 = 65536 ms → capped anyway */
 
+    /* Graceful stop: SIGINT/SIGTERM exit the loop through the normal
+     * teardown path so the learned peer topology gets saved */
+    signal(SIGINT, listen_signal_handler);
+    signal(SIGTERM, listen_signal_handler);
+    time_t last_cache_save = 0;
+
     /* INFINITE RECONNECTION CYCLE */
     while (1) {
+        if (listen_shutdown) break;
         /* KEY COLLECTION LOGIC (Identify target recipients) */
         if (strcmp(mode, "last") == 0 && !pubkey_hash_b64) {
             if (key_hashes) free_key_hashes(key_hashes, key_count);
@@ -967,6 +991,7 @@ int listen_alerts(int argc, char *argv[], int verbose, int execute, int daemon_e
                 }
                 goto backoff;
             }
+            enable_keepalive(sock);
             log_event("DEBUG", -1, current_ip, 0, "Connection established");
 
             /* --- STANDARD COMMAND (LISTEN/SUBSCRIBE) --- */
@@ -990,7 +1015,7 @@ int listen_alerts(int argc, char *argv[], int verbose, int execute, int daemon_e
             uint32_t msg_len_net = htonl(req_len);
             if (send(sock, &msg_len_net, sizeof(uint32_t), MSG_NOSIGNAL) != sizeof(uint32_t) ||
                 send(sock, req_buffer, req_len, MSG_NOSIGNAL) != req_len) {
-                peer_manager_mark_bad(current_ip);
+                peer_manager_mark_bad_last();
                 free(req_buffer); close(sock); 
                 continue; 
             }
@@ -1020,6 +1045,12 @@ int listen_alerts(int argc, char *argv[], int verbose, int execute, int daemon_e
 
                 /* [TIMELOCK LOGIC] Check pending alerts */
                 time_t now = time(NULL);
+                if (listen_shutdown) { connection_ok = 0; break; }
+                /* Long-lived sessions persist learned PEX topology as they go */
+                if (l2_mesh_enabled && now - last_cache_save >= 60) {
+                    mesh_save_peers_cache();
+                    last_cache_save = now;
+                }
                 PendingAlert **prev = &pending_alerts;
                 while (*prev) {
                     if ((*prev)->unlock_at <= now && (*prev)->expire_at > now) {
@@ -1065,10 +1096,10 @@ int listen_alerts(int argc, char *argv[], int verbose, int execute, int daemon_e
                     if (nread == 0) {
                         /* The server simply closed the socket—this is NORMAL for LAST/SINGLE */
                         if (strcmp(mode, "last") != 0 && strcmp(mode, "single") != 0) {
-                            peer_manager_mark_bad(current_ip);
+                            peer_manager_mark_bad_last();
                         }
                     } else {
-                        peer_manager_mark_bad(current_ip);
+                        peer_manager_mark_bad_last();
                     }
                     connection_ok = 0; 
                     break;
@@ -1131,17 +1162,22 @@ int listen_alerts(int argc, char *argv[], int verbose, int execute, int daemon_e
         if (key_hashes) { free_key_hashes(key_hashes, key_count); key_hashes = NULL; key_count = 0; }
         if (!should_reconnect) return 0;
 
-        int backoff_ms = (1 << consecutive_failures) * 1000;
+        /* First reconnect after a drop is immediate: the dead node is already
+         * penalized and sticky invalidated, probing the rest takes milliseconds */
+        int backoff_ms = (consecutive_failures == 0) ? 0 : (1 << consecutive_failures) * 1000;
         if (backoff_ms > MAX_BACKOFF_CAP_MS) backoff_ms = MAX_BACKOFF_CAP_MS;
 
         char time_str[32]; get_utc_time_str(time_str, sizeof(time_str));
         log_event("WARN", -1, NULL, 0, "Connection lost, reconnecting in %d ms...", backoff_ms);
 
-        struct timespec ts = { .tv_sec = backoff_ms / 1000, .tv_nsec = (backoff_ms % 1000) * 1000000L };
-        nanosleep(&ts, NULL); 
+        if (backoff_ms > 0) {
+            struct timespec ts = { .tv_sec = backoff_ms / 1000, .tv_nsec = (backoff_ms % 1000) * 1000000L };
+            nanosleep(&ts, NULL);
+        }
         if (consecutive_failures < MAX_FAILURES_CAP) consecutive_failures++;
     }
 
+    mesh_save_peers_cache();
     return 0;
 }
 
