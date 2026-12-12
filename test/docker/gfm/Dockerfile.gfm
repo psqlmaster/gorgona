@@ -1,0 +1,48 @@
+# GFM test node: gorgonad (built from the working tree) + PostgreSQL + gfm.py
+# in one container, mirroring how a real gfm node looks. Build context is the
+# repository root:
+#   docker compose -f test/docker/gfm/docker-compose.yml up -d --build
+#
+# PG_MAJOR selects the PostgreSQL major version from the PGDG apt repo
+# (19 by default; any version published for bookworm-pgdg works):
+#   PG_MAJOR=17 docker compose -f .../docker-compose.yml up -d --build
+FROM debian:bookworm-slim AS build
+RUN apt-get update -qq \
+    && apt-get install -y -qq --no-install-recommends gcc libc6-dev make libssl-dev > /dev/null
+WORKDIR /src
+COPY Makefile ./
+COPY common/ ./common/
+COPY server/ ./server/
+COPY client/ ./client/
+# Build hosts have no .git, so the version tag must be passed in explicitly
+ARG SERVER_VER=0.0.0
+RUN make SERVER_VER=${SERVER_VER} > /dev/null
+
+FROM debian:bookworm-slim
+ARG PG_MAJOR=19
+RUN apt-get update -qq \
+    && apt-get install -y -qq --no-install-recommends curl ca-certificates > /dev/null \
+    && install -d /usr/share/postgresql-common/pgdg \
+    && curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
+        https://www.postgresql.org/media/keys/ACCC4CF8.asc \
+    && echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt bookworm-pgdg main" \
+        > /etc/apt/sources.list.d/pgdg.list \
+    && apt-get update -qq \
+    && apt-get install -y -qq --no-install-recommends \
+        libssl3 postgresql-${PG_MAJOR} python3 sudo procps > /dev/null \
+    && rm -rf /var/lib/apt/lists/*
+# apt creates a default cluster without data-checksums; docker also seeds
+# named volumes from the image, so it would reappear on every fresh volume
+# and masquerade as "existing primary data" in front of the gfm startup gate.
+# Drop it: init_pg.sh creates the real one (with checksums) at first boot.
+RUN pg_dropcluster --stop ${PG_MAJOR} main || true
+# The major version is needed at runtime by entrypoint/init_pg/gfm.conf rendering.
+ENV PG_MAJOR=${PG_MAJOR}
+COPY --from=build /src/gorgonad /src/gorgona /usr/local/bin/
+# gfm.py and gfm_rebuild.sh are bind-mounted from the repo at run time so the
+# stand always tests the working tree, not a baked-in copy.
+COPY test/docker/gfm/entrypoint.sh test/docker/gfm/init_pg.sh test/docker/gfm/systemctl /usr/local/bin/
+RUN chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/init_pg.sh /usr/local/bin/systemctl \
+    && mkdir -p /etc/gorgona /var/lib/gorgona /var/log/gorgona /opt/gfm
+WORKDIR /var/log/gorgona
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

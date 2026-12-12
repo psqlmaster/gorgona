@@ -1,0 +1,24 @@
+#!/bin/bash
+# Minimal systemctl shim for the systemd-less container. gfm.py (demote) and
+# gfm_rebuild.sh (stop/start) drive Postgres through systemctl; here it maps
+# postgresql@VER-INST units to pg_ctlcluster. Anything else is a silent no-op.
+ACTION=$1
+UNIT=$2
+case "$UNIT" in
+    postgresql@*)
+        V=${UNIT#postgresql@}
+        VER=${V%%-*}
+        INST=${V#*-}
+        case "$ACTION" in
+            start)   exec pg_ctlcluster "$VER" "$INST" start ;;
+            stop)    exec pg_ctlcluster "$VER" "$INST" stop ;;
+            restart) exec pg_ctlcluster "$VER" "$INST" restart ;;
+            reload)  exec pg_ctlcluster "$VER" "$INST" reload ;;
+            status)  exec pg_lsclusters ;;
+            *)       exit 0 ;;
+        esac
+        ;;
+    *)
+        exit 0
+        ;;
+esac
