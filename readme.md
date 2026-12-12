@@ -265,12 +265,13 @@ log_file = /var/log/gorgona/gorgonad.log               # Optional; if log_file i
 
 [replication]
 # If sync_psk is set, the client joins the Layer 2 Mesh:
-# 1. Automatically discovers new nodes and updates <data_dir>/gorgona/peers.cache
+# 1. Automatically discovers new nodes and updates <data_dir>/peers.cache
 # 2. Uses parallel probes (Happy Eyeballs) to find the fastest entry point
 # 3. Prioritizes 127.0.0.1 if a local sidecar daemon is running
 # support (systemctl reload gorgonad)
 sync_psk = BQQCyN8zo4La2lRSIQ2jLp5imEa0JzdXp2PKogP3    # P2P cluster authentication key
 sync_interval = 60                                     # Mesh maintenance frequency (sec) (systemctl reload gorgonad)
+chain_audit_interval = 0                               # Peer chain-tip reconciliation period; 0 = auto max(sync_interval*2, 10)s (systemctl reload gorgonad)
 peer = 46.138.247.148:7777                              # Remote peer address(seed) to sync with
 #peer = node-beta.gorgona.local:7777                   # Remote peer (FQDN/DNS format)
 ```
@@ -282,6 +283,10 @@ Controls the `gorgona` client and Remote Command Execution (RCE) mappings.
 ip = 46.138.247.148 
 port = 7777
 sync_psk = BQQCyN8zo4La2lRSIQ2jLp5imEa0JzdXp2PKogP3    # P2P cluster authentication key (optionally)
+# Static failover nodes, tried when the primary ip/port is unreachable.
+# One per line (`peer`) or comma-separated (`peers`); both are repeatable.
+# peer = 46.138.247.149:7777
+# peers = 46.138.247.150:7777, 46.138.247.151:7777
 
 # paths (optional - defaults shown below)
 data_dir = /var/lib/gorgona                            # Base directory for history.log, peers.cache, sticky_node
