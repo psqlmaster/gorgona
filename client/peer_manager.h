@@ -37,6 +37,7 @@ void peer_manager_load_cache(Config *config);
 int peer_manager_get_best_connection(void);
 
 void peer_manager_update_cache(const char *payload);
-void peer_manager_mark_bad(const char *ip);
+void peer_manager_mark_bad(const char *ip, int port);
+void peer_manager_mark_bad_last(void);
 
 #endif /* PEER_MANAGER_H */

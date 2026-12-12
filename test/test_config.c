@@ -8,8 +8,9 @@
 #include <sys/stat.h>
 #include "config.h"
 #include "common.h"
+#include "peer_manager.h"
 
-/* Control mock behavior: 0 = valid config, 1 = missing file, 2 = empty file */
+/* Control mock behavior: 0 = valid, 1 = missing file, 2 = empty, 3 = with peers list */
 static int mock_config_mode = 0;
 
 /*
@@ -27,6 +28,13 @@ FILE *fopen(const char *path, const char *mode) {
                                  "port=7777\n"
                                  "[exec_commands]\n"
                                  "df=/home/su/repository/c/gorgona/test/df.sh\n");
+                rewind(mock_fp);
+            } else if (mock_config_mode == 3) {
+                fprintf(mock_fp, "[server]\n"
+                                 "ip=192.168.1.200\n"
+                                 "port=7777\n"
+                                 "peers = 10.0.0.2:7777, 10.0.0.3:7778\n"
+                                 "peer = 10.0.0.4:7779\n");
                 rewind(mock_fp);
             }
             return mock_fp;
@@ -57,6 +65,34 @@ START_TEST(test_read_config_missing) {
     read_config("/etc/gorgona/gorgona.conf", &config, 0);
     /* Should fall back to defaults defined in config.c */
     ck_assert_str_eq(config.server_ip, DEFAULT_SERVER_IP);
+}
+END_TEST
+
+START_TEST(test_read_config_peers_list) {
+    mock_config_mode = 3;
+    Config config;
+    memset(&config, 0, sizeof(Config));
+    read_config("/etc/gorgona/gorgona.conf", &config, 0);
+    ck_assert_str_eq(config.static_peers[0], "10.0.0.2:7777");
+    ck_assert_str_eq(config.static_peers[1], "10.0.0.3:7778");
+    /* repeatable single-entry form, same as the server config */
+    ck_assert_int_eq(config.static_peer_count, 3);
+    ck_assert_str_eq(config.static_peers[2], "10.0.0.4:7779");
+}
+END_TEST
+
+START_TEST(test_peer_static_fqdn_resolution) {
+    Config config;
+    memset(&config, 0, sizeof(Config));
+    strncpy(config.server_ip, "192.168.1.200", sizeof(config.server_ip) - 1);
+    config.server_port = 7777;
+    snprintf(config.static_peers[0], sizeof(config.static_peers[0]), "localhost:7777");
+    snprintf(config.static_peers[1], sizeof(config.static_peers[1]), "no-such-host.invalid:7777");
+    config.static_peer_count = 2;
+
+    peer_manager_load_cache(&config);
+    /* server_ip + localhost resolved to 127.0.0.1; the invalid name is dropped */
+    ck_assert_int_eq(peer_count, 2);
 }
 END_TEST
 
@@ -171,6 +207,8 @@ Suite *config_suite(void) {
     TCase *tc_core = tcase_create("Core");
     tcase_add_test(tc_core, test_read_config_valid);
     tcase_add_test(tc_core, test_read_config_missing);
+    tcase_add_test(tc_core, test_read_config_peers_list);
+    tcase_add_test(tc_core, test_peer_static_fqdn_resolution);
     suite_add_tcase(s, tc_core);
 
     TCase *tc_keys = tcase_create("KeyArgs");

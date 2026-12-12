@@ -50,6 +50,7 @@
 #include <netinet/tcp.h>
 #include <sys/select.h>
 #include <sys/stat.h> 
+#include <netdb.h>
 #include <time.h>
 #include "peer_manager.h"
 #include "common.h" 
@@ -62,11 +63,18 @@ extern int verbose;
 void trim_string(char *str); 
 
 static PeerAddr known_peers[MAX_PEER_TARGETS];
-static char penalty_ips[MAX_PEER_TARGETS][INET_ADDRSTRLEN];
+/* Penalty table keyed by "ip:port": several endpoints may share one host */
+static char penalty_keys[MAX_PEER_TARGETS][64];
 static time_t penalty_until[MAX_PEER_TARGETS]; 
 static int penalty_fails[MAX_PEER_TARGETS]; 
 static int penalty_count = 0;
 int peer_count = 0;
+/* Endpoint of the most recently handed-out socket, for mark_bad_last */
+static char last_conn[64] = "";
+
+static void make_pkey(char *out, size_t n, const char *ip, int port) {
+    snprintf(out, n, "%.45s:%d", ip ? ip : "?", port);
+}
 
 /**
  * Сохранение таблицы штрафов в файл (в /dev/shm)
@@ -75,7 +83,7 @@ static void save_penalties() {
     FILE *fp = fopen(PENALTY_SHM_PATH, "w");
     if (!fp) return;
     for (int i = 0; i < penalty_count; i++) {
-        fprintf(fp, "%s %ld %d\n", penalty_ips[i], (long)penalty_until[i], penalty_fails[i]);
+        fprintf(fp, "%s %ld %d\n", penalty_keys[i], (long)penalty_until[i], penalty_fails[i]);
     }
     fclose(fp);
     chmod(PENALTY_SHM_PATH, 0666);
@@ -92,14 +100,14 @@ static void load_penalties() {
     }
     
     int count = 0;
-    char ip_buf[INET_ADDRSTRLEN];
+    char key_buf[64];
     long until_val;
     int fails_val;
 
     while (count < MAX_PEER_TARGETS && 
-           fscanf(fp, "%15s %ld %d", ip_buf, &until_val, &fails_val) == 3) {
-        strncpy(penalty_ips[count], ip_buf, INET_ADDRSTRLEN - 1);
-        penalty_ips[count][INET_ADDRSTRLEN - 1] = '\0';
+           fscanf(fp, "%63s %ld %d", key_buf, &until_val, &fails_val) == 3) {
+        strncpy(penalty_keys[count], key_buf, sizeof(penalty_keys[count]) - 1);
+        penalty_keys[count][sizeof(penalty_keys[count]) - 1] = '\0';
         penalty_until[count] = (time_t)until_val;
         penalty_fails[count] = fails_val;
         count++;
@@ -108,10 +116,10 @@ static void load_penalties() {
     fclose(fp);
 }
 
-static bool is_penalized(const char *ip) {
+static bool is_penalized(const char *key) {
     time_t now = time(NULL);
     for (int i = 0; i < penalty_count; i++) {
-        if (strcmp(penalty_ips[i], ip) == 0) {
+        if (strcmp(penalty_keys[i], key) == 0) {
             if (now < penalty_until[i]) return true;
             return false;
         }
@@ -119,28 +127,96 @@ static bool is_penalized(const char *ip) {
     return false;
 }
 
+/* Creates gorgona_data_dir (and missing parents) so sticky_node,
+ * peers.cache and history.log are not silently lost. */
+static void ensure_data_dir(void) {
+    char path[256];
+    strncpy(path, gorgona_data_dir, sizeof(path) - 1);
+    path[sizeof(path) - 1] = '\0';
+
+    size_t len = strlen(path);
+    while (len > 1 && path[len - 1] == '/') path[--len] = '\0';
+
+    for (char *p = path + 1; ; p++) {
+        if (*p != '/' && *p != '\0') continue;
+        char saved = *p;
+        *p = '\0';
+        if (mkdir(path, 0755) != 0 && errno != EEXIST && verbose)
+            fprintf(stderr, "Mesh: cannot create data_dir '%s': %s\n", path, strerror(errno));
+        *p = saved;
+        if (saved == '\0') break;
+    }
+}
+
+/* Resolves a peer address to numeric IPv4. Names are looked up once per
+ * load pass (connect path, not the frame receive path); failures retry on
+ * the next session_open because they simply never enter the table. */
+static bool resolve_peer(const char *addr, char *out, size_t outlen) {
+    struct in_addr tmp;
+    if (inet_pton(AF_INET, addr, &tmp) == 1) {
+        strncpy(out, addr, outlen - 1);
+        out[outlen - 1] = '\0';
+        return true;
+    }
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    bool ok = false;
+    if (getaddrinfo(addr, NULL, &hints, &res) == 0 && res && res->ai_addr) {
+        struct sockaddr_in *sa = (struct sockaddr_in *)res->ai_addr;
+        if (inet_ntop(AF_INET, &sa->sin_addr, out, outlen)) ok = true;
+    }
+    if (res) freeaddrinfo(res);
+    return ok;
+}
+
 /**
  * Helper to add unique peer addresses and prevent duplicates.
  */
 static void add_peer(const char *ip, int port) {
-    if (peer_count >= MAX_PEER_TARGETS || !ip || strlen(ip) < 7) return;
+    if (peer_count >= MAX_PEER_TARGETS || !ip) return;
     
     char clean_ip[64];
     strncpy(clean_ip, ip, sizeof(clean_ip)-1);
     clean_ip[sizeof(clean_ip)-1] = '\0';
     trim_string(clean_ip);
+    if (clean_ip[0] == '\0') return;
 
-    for (int i = 0; i < peer_count; i++) {
-        if (strcmp(known_peers[i].ip, clean_ip) == 0 && known_peers[i].port == port) return;
+    /* FQDN candidates are stored resolved: probing, sticky and the penalty
+     * box all work with numeric IPv4 only */
+    char resolved[INET_ADDRSTRLEN];
+    if (!resolve_peer(clean_ip, resolved, sizeof(resolved))) {
+        if (verbose) printf("Mesh: cannot resolve peer '%s', skipped\n", clean_ip);
+        return;
     }
 
-    strncpy(known_peers[peer_count].ip, clean_ip, INET_ADDRSTRLEN - 1);
+    for (int i = 0; i < peer_count; i++) {
+        if (strcmp(known_peers[i].ip, resolved) == 0 && known_peers[i].port == port) return;
+    }
+
+    strncpy(known_peers[peer_count].ip, resolved, INET_ADDRSTRLEN - 1);
     known_peers[peer_count].ip[INET_ADDRSTRLEN - 1] = '\0';
     known_peers[peer_count].port = port;
     peer_count++;
 }
 
+/* Adds the static "peers = ip:port,..." list from the config as
+ * failover candidates (needed when PEX addresses are unreachable). */
+static void add_static_peers(Config *config) {
+    for (int i = 0; i < config->static_peer_count; i++) {
+        char entry[64];
+        strncpy(entry, config->static_peers[i], sizeof(entry) - 1);
+        entry[sizeof(entry) - 1] = '\0';
+        char *colon = strrchr(entry, ':');
+        if (!colon) continue;
+        *colon = '\0';
+        add_peer(entry, atoi(colon + 1));
+    }
+}
+
 void peer_manager_load_cache(Config *config) {
+    ensure_data_dir();
     peer_count = 0;
     memset(known_peers, 0, sizeof(known_peers));
     /* КРИТИЧНО: Загружаем штрафы из SHM сразу при старте */
@@ -150,6 +226,7 @@ void peer_manager_load_cache(Config *config) {
         if (config->server_ip[0] != '\0') {
             add_peer(config->server_ip, config->server_port);
         }
+        add_static_peers(config);
         return; 
     }
     /* Case B: Smart Mesh mode */
@@ -173,6 +250,7 @@ void peer_manager_load_cache(Config *config) {
     if (config->server_ip[0] != '\0') {
         add_peer(config->server_ip, config->server_port);
     }
+    add_static_peers(config);
     if (verbose) {
         printf("Mesh Status: Orchestration candidates loaded (Count: %d, Head: %s)\n", 
                peer_count, peer_count > 0 ? known_peers[0].ip : "None");
@@ -182,10 +260,10 @@ void peer_manager_load_cache(Config *config) {
 /**
  * Сброс счетчика ошибок при успешном подключении.
  */
-static void reset_penalty(const char *ip) {
+static void reset_penalty(const char *key) {
     bool changed = false;
     for (int i = 0; i < penalty_count; i++) {
-        if (strcmp(penalty_ips[i], ip) == 0) {
+        if (strcmp(penalty_keys[i], key) == 0) {
             if (penalty_fails[i] > 0) {
                 penalty_fails[i] = 0;
                 penalty_until[i] = 0;
@@ -226,7 +304,9 @@ int peer_manager_get_best_connection(void) {
                 strncpy(sticky_ip, buf, INET_ADDRSTRLEN - 1);
                 sticky_port = atoi(colon + 1);
                 /* Если нода не в бане — пометим как рабочую */
-                if (!is_penalized(sticky_ip)) {
+                char sticky_key[64];
+                make_pkey(sticky_key, sizeof(sticky_key), sticky_ip, sticky_port);
+                if (!is_penalized(sticky_key)) {
                     has_sticky = true;
                 }
             }
@@ -242,11 +322,14 @@ int peer_manager_get_best_connection(void) {
         if (verbose) printf("Mesh: Trying sticky node [%s:%d]\n", sticky_ip, sticky_port);
         int sd = connect_with_timeout(sticky_ip, sticky_port, PROBE_TIMEOUT_MS);
         if (sd >= 0) {
-            reset_penalty(sticky_ip);
+            char sticky_key[64];
+            make_pkey(sticky_key, sizeof(sticky_key), sticky_ip, sticky_port);
+            reset_penalty(sticky_key);
+            snprintf(last_conn, sizeof(last_conn), "%s", sticky_key);
             return sd;
         }
         /* Sticky подвела — наказываем её */
-        peer_manager_mark_bad(sticky_ip);
+        peer_manager_mark_bad(sticky_ip, sticky_port);
     }
 
     /* 
@@ -261,8 +344,13 @@ int peer_manager_get_best_connection(void) {
      * longer cost one serial timeout each.
      */
     int cand[MAX_PEER_TARGETS], cand_fd[MAX_PEER_TARGETS], nfd = 0;
+    /* Second pass ignores the penalty box: with every candidate penalized
+     * the client must still probe, otherwise a recovered node stays locked out */
+    for (int pass = 0; pass < 2 && nfd == 0; pass++) {
     for (int i = 0; i < peer_count && nfd < MAX_PEER_TARGETS; i++) {
-        if (is_penalized(known_peers[i].ip)) continue;
+        char cand_key[64];
+        make_pkey(cand_key, sizeof(cand_key), known_peers[i].ip, known_peers[i].port);
+        if (pass == 0 && is_penalized(cand_key)) continue;
         if (strcmp(known_peers[i].ip, sticky_ip) == 0) continue;
         struct sockaddr_in sa = {0};
         sa.sin_family = AF_INET;
@@ -277,10 +365,11 @@ int peer_manager_get_best_connection(void) {
         }
         if (errno != EINPROGRESS) {
             close(fd);
-            peer_manager_mark_bad(known_peers[i].ip);
+            peer_manager_mark_bad(known_peers[i].ip, known_peers[i].port);
             continue;
         }
         cand[nfd] = i; cand_fd[nfd] = fd; nfd++;
+    }
     }
 
     struct timeval tv = { PROBE_TIMEOUT_MS / 1000, (PROBE_TIMEOUT_MS % 1000) * 1000 };
@@ -296,7 +385,7 @@ int peer_manager_get_best_connection(void) {
             getsockopt(cand_fd[k], SOL_SOCKET, SO_ERROR, &err, &el);
             if (err == 0) { winner = cand[k]; wfd = cand_fd[k]; }
             else {
-                peer_manager_mark_bad(known_peers[cand[k]].ip);
+                peer_manager_mark_bad(known_peers[cand[k]].ip, known_peers[cand[k]].port);
                 close(cand_fd[k]);
                 cand_fd[k] = cand_fd[nfd - 1]; cand[k] = cand[nfd - 1]; nfd--;
             }
@@ -304,7 +393,7 @@ int peer_manager_get_best_connection(void) {
     }
     if (winner < 0) { /* timeout: penalize everyone still pending */
         for (int k = 0; k < nfd; k++) {
-            peer_manager_mark_bad(known_peers[cand[k]].ip);
+            peer_manager_mark_bad(known_peers[cand[k]].ip, known_peers[cand[k]].port);
             close(cand_fd[k]);
         }
     } else {
@@ -318,7 +407,8 @@ int peer_manager_get_best_connection(void) {
         int nd = 1;
         setsockopt(wfd, IPPROTO_TCP, TCP_NODELAY, &nd, sizeof nd);
         if (verbose) printf("Mesh: Connected to [%s:%d]\n", known_peers[winner].ip, known_peers[winner].port);
-        reset_penalty(known_peers[winner].ip);
+        make_pkey(last_conn, sizeof(last_conn), known_peers[winner].ip, known_peers[winner].port);
+        reset_penalty(last_conn);
         save_sticky_node(known_peers[winner].ip, known_peers[winner].port);
         return wfd;
     }
@@ -370,19 +460,22 @@ void peer_manager_update_cache(const char *payload) {
 /**
  * Penalizes a node for protocol/auth failure to avoid retrying it.
  */
-void peer_manager_mark_bad(const char *ip) {
+void peer_manager_mark_bad(const char *ip, int port) {
     if (!ip) return;
+    char key[64];
+    make_pkey(key, sizeof(key), ip, port);
     load_penalties(); /* Обновляем данные перед изменением */
     
     time_t now = time(NULL);
     int idx = -1;
     for (int i = 0; i < penalty_count; i++) {
-        if (strcmp(penalty_ips[i], ip) == 0) { idx = i; break; }
+        if (strcmp(penalty_keys[i], key) == 0) { idx = i; break; }
     }
 
     if (idx == -1 && penalty_count < MAX_PEER_TARGETS) {
         idx = penalty_count++;
-        strncpy(penalty_ips[idx], ip, INET_ADDRSTRLEN - 1);
+        strncpy(penalty_keys[idx], key, sizeof(penalty_keys[idx]) - 1);
+        penalty_keys[idx][sizeof(penalty_keys[idx]) - 1] = '\0';
         penalty_fails[idx] = 0;
     }
 
@@ -394,7 +487,20 @@ void peer_manager_mark_bad(const char *ip) {
         penalty_until[idx] = now + delay;
         save_penalties(); /* Сразу сохраняем */
         
-        if (verbose) printf("Mesh: Applied %ds penalty to %s\n", delay, ip);
+        if (verbose) printf("Mesh: Applied %ds penalty to %s\n", delay, key);
     }
     invalidate_sticky_node();
+}
+
+/* Penalize the endpoint of the most recently handed-out socket; protocol
+ * failures know no port, the manager remembers which one it gave out. */
+void peer_manager_mark_bad_last(void) {
+    if (last_conn[0] == '\0') return;
+    char copy[64];
+    strncpy(copy, last_conn, sizeof(copy) - 1);
+    copy[sizeof(copy) - 1] = '\0';
+    char *colon = strrchr(copy, ':');
+    if (!colon) return;
+    *colon = '\0';
+    peer_manager_mark_bad(copy, atoi(colon + 1));
 }
