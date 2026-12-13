@@ -30,5 +30,6 @@ void snowflake_set_worker(uint16_t worker);
  */
 time_t snowflake_to_timestamp(uint64_t id);
 time_t get_cluster_logical_time(void);
+time_t get_cluster_logical_time_guarded(void);
 
 #endif

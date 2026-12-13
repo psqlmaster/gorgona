@@ -454,6 +454,11 @@ void clean_expired_alerts(Recipient *rec) {
     clean_expired_alerts_logic(rec, time(NULL));
 }
 
+/* Byte-based compaction trigger with scaled floor and rewrite cooldown */
+static bool storage_should_compact(Recipient *rec) {
+    return alert_db_should_compact(rec);
+}
+
 /**
  * Removes the oldest alert and manages persistent storage compaction.
  */
@@ -478,14 +483,8 @@ void remove_oldest_alert(Recipient *rec) {
         } else if (rec->count == 0 && rec->waste_count > 0) {
             should_vacuum = true;
         } else {
-            if (rec->fd >= 0) {
-                struct stat st;
-                if (fstat(rec->fd, &st) == 0) {
-                    size_t disk_size = st.st_size;
-                    if (disk_size > rec->used_size * 2 && disk_size > 4 * 1024 * 1024) {
-                        should_vacuum = true;
-                    }
-                }
+            if (storage_should_compact(rec)) {
+                should_vacuum = true;
             }
         }
     }
@@ -1093,9 +1092,8 @@ void send_alert_to_peer(int sub_index, const unsigned char *pubkey_hash, Alert *
 void run_global_maintenance(void) {
     time_t now = time(NULL); /* Системное время для сетевых таймаутов */
     
-    /* 1. Определяем "Логическое время кластера" по Pulse */
-    uint64_t max_id = get_max_alert_id();
-    time_t cluster_now = (max_id > 0) ? snowflake_to_timestamp(max_id) : now;
+    /* 1. Определяем "Логическое время кластера" по Pulse, с фоллбэком на системное время при простое */
+    time_t cluster_now = get_cluster_logical_time_guarded();
     
     /* --- LAYER 1: Storage & Memory Cleanup --- */
     for (int sh = 0; sh < g_num_shards; sh++) {
@@ -1117,15 +1115,16 @@ void run_global_maintenance(void) {
             need_sync = true;
         else if (rec->waste_count >= waste_limit)
             need_sync = true;
-        else if (use_disk_db && rec->fd >= 0) {
-            struct stat st;
-            if (fstat(rec->fd, &st) == 0) {
-                size_t disk = (size_t)st.st_size;
-                if (disk > rec->used_size * 2 && disk > 4 * 1024 * 1024)
-                    need_sync = true;
-            }
-        }
+        else if (use_disk_db && storage_should_compact(rec))
+            need_sync = true;
         if (need_sync && use_disk_db) {
+            size_t disk = 0;
+            size_t reclaimable = alert_db_reclaimable_bytes(rec, &disk);
+            if (reclaimable >= VACUUM_MIN_RECLAIM_BYTES) {
+                log_event("INFO", -1, NULL, 0,
+                          "[VACUUM] Maintenance compaction: reclaimable=%.2f MB of %.2f MB, count=%d",
+                          reclaimable / (1024.0 * 1024.0), disk / (1024.0 * 1024.0), rec->count);
+            }
             if (alert_db_sync(rec) == 1) {
                 /* файл пуст > recipient удалён с диска */
                 remove_recipient_at_index(st, i);

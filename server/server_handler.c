@@ -1401,7 +1401,7 @@ void run_server(int server_fd) {
         SRV_LOCK();
 
         /* Dynamic timeout calculation */
-        time_t logical_now = get_cluster_logical_time();
+        time_t logical_now = get_cluster_logical_time_guarded();
         static time_t last_maintenance = 0;
         if (last_maintenance == 0) last_maintenance = logical_now;
         int elapsed = (int)(logical_now - last_maintenance);
