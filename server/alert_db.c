@@ -24,6 +24,7 @@ extern int verbose;
 extern int max_alerts;
 extern int vacuum_threshold; 
 extern int max_alert_ttl;
+extern int vacuum_check_interval;
 
 static int cmp_alert_id_asc(const void *a, const void *b) {
     uint64_t id_a = ((const Alert *)a)->id;
@@ -370,7 +371,7 @@ int alert_db_sync(Recipient *rec) {
     snprintf(filename, sizeof(filename), "%s/alerts/%s.alerts", gorgona_data_dir, hash_b64);
     snprintf(tmp, sizeof(tmp), "%s/alerts/%s.alerts.tmp", gorgona_data_dir, hash_b64);
 //    time_t now = time(NULL);
-    time_t logical_now = get_cluster_logical_time();
+    time_t logical_now = get_cluster_logical_time_guarded();
     int t_fd = open(tmp, O_RDWR | O_CREAT | O_TRUNC, 0600);
     if (t_fd < 0) {
         free(hash_b64);
@@ -423,6 +424,7 @@ int alert_db_sync(Recipient *rec) {
         j++;
     }
     rec->count = j;
+    rec->last_sync_time = logical_now;
     /* Хэш-цепь не обнуляем — пересчитываем только связи при удалении протухших, 
      * либо просто берем хвост сохраненной цепи */
     rec->waste_count = 0;
@@ -492,151 +494,104 @@ int alert_db_sync(Recipient *rec) {
     return 0; 
 }
 
+/*
+ * Bytes alert_db_sync() could physically reclaim from disk right now.
+ * Compares the real file size with the packed size of records sync would keep,
+ * so dead bytes of alerts already evicted from RAM are counted as well.
+ */
+size_t alert_db_reclaimable_bytes(const Recipient *rec, size_t *disk_size_out) {
+    if (disk_size_out) *disk_size_out = 0;
+    if (!rec || rec->fd < 0) return 0;
+    struct stat st;
+    if (fstat(rec->fd, &st) != 0) return 0;
+    size_t disk = (size_t)st.st_size;
+    if (disk_size_out) *disk_size_out = disk;
+
+    time_t logical_now = get_cluster_logical_time_guarded();
+    size_t kept_size = 0;
+    for (int i = 0; i < rec->count; i++) {
+        const Alert *a = &rec->alerts[i];
+        /* Same keep/drop criteria as alert_db_sync() */
+        bool is_time_expired = (a->expire_at != 0 && a->expire_at <= logical_now);
+        bool is_old_tombstone = (!a->active && (logical_now - a->create_at > max_alert_ttl));
+        if (is_time_expired || is_old_tombstone) continue;
+        kept_size += 88 + a->text_len + a->encrypted_key_len + a->iv_len + GCM_TAG_LEN + 4;
+    }
+    return (disk > kept_size) ? (disk - kept_size) : 0;
+}
+
+/*
+ * Compaction decision for byte-triggered vacuum paths.
+ * Requires reclaimable waste above an absolute floor scaled with file size
+ * (2%, min VACUUM_MIN_RECLAIM_BYTES), above the configured percentage, and
+ * outside the per-recipient rewrite cooldown to bound rewrite cost on GB files.
+ */
+bool alert_db_should_compact(const Recipient *rec) {
+    size_t disk = 0;
+    size_t reclaimable = alert_db_reclaimable_bytes(rec, &disk);
+    if (disk == 0 || reclaimable == 0) return false;
+
+    size_t min_reclaim = VACUUM_MIN_RECLAIM_BYTES;
+    size_t scaled_floor = disk / 50; /* 2% of the file size */
+    if (scaled_floor > min_reclaim) min_reclaim = scaled_floor;
+    if (reclaimable < min_reclaim) return false;
+
+    if ((reclaimable * 100) / disk < (size_t)vacuum_threshold) return false;
+
+    time_t logical_now = get_cluster_logical_time_guarded();
+    if (rec->last_sync_time > 0 &&
+        (logical_now - rec->last_sync_time) < vacuum_check_interval)
+        return false;
+    return true;
+}
+
 /**
  * Smart background vacuum.
- * Checks if the amount of physically expired records justifies a file rewrite.
- * Prevents disk thrashing by using size and percentage thresholds.
- * Additionally forces vacuum for large files with high waste_count
- * (even if some tombstones are still young) to prevent multi-hundred-MB bloat.
+ * Compaction is driven by real reclaimable bytes on disk: everything the file
+ * holds except what alert_db_sync() would keep. Fires when waste reaches both
+ * an absolute floor and the configured percentage, so large short-lived alerts
+ * are reclaimed quickly while tiny gains never cause rewrite storms.
  */
 void alert_db_background_vacuum(void) {
-//    time_t now = time(NULL);
-    time_t logical_now = get_cluster_logical_time();
     log_event("DEBUG", -1, NULL, 0,
-              "[VACUUM] Background check started: recipients=%d, threshold=%d%%, now=%ld",
-              storage_total_recipients(), vacuum_threshold, (long)logical_now);
+              "[VACUUM] Background check started: recipients=%d, threshold=%d%%",
+              storage_total_recipients(), vacuum_threshold);
 
     for (int sh = 0; sh < g_num_shards; sh++) {
     shard_lock(sh);
     for (int r = 0; r < g_shards[sh].storage.recipient_count; r++) {
         StorageCtx *st = &g_shards[sh].storage;
         Recipient *rec = &st->recipients[r];
-        log_event("DEBUG", -1, NULL, 0,
-                  "[VACUUM] Recipient[%d]: fd=%d, count=%d, used_size=%zu bytes (%.2f MB), waste_count=%d",
-                  r, rec->fd, rec->count, rec->used_size,
-                  rec->used_size / (1024.0 * 1024.0), rec->waste_count);
 
-        /* Skip closed, empty or small files */
-        if (rec->fd < 0) {
-            log_event("DEBUG", -1, NULL, 0, "[VACUUM] Recipient[%d]: SKIP - fd < 0", r);
-            continue;
-        }
-        if (rec->count == 0) {
-            log_event("DEBUG", -1, NULL, 0, "[VACUUM] Recipient[%d]: SKIP - count == 0", r);
-            continue;
-        }
-        if (rec->used_size < 5 * 1024 * 1024) {
+        if (rec->fd < 0) continue;
+
+        size_t disk_size = 0;
+        size_t reclaimable = alert_db_reclaimable_bytes(rec, &disk_size);
+        if (!alert_db_should_compact(rec)) {
             log_event("DEBUG", -1, NULL, 0,
-                      "[VACUUM] Recipient[%d]: SKIP - used_size < 5MB (%.2f MB)",
-                      r, rec->used_size / (1024.0 * 1024.0));
+                      "[VACUUM] Recipient[%d]: SKIP - reclaimable=%.2f MB of %.2f MB "
+                      "(below scaled floor/percent or in cooldown)",
+                      r, reclaimable / (1024.0 * 1024.0), disk_size / (1024.0 * 1024.0));
             continue;
         }
 
-        /* Calculate reclaimable space.
-         * Tombstones younger than max_alert_ttl are intentionally kept
-         * for P2P hash-chain integrity. */
-        size_t reclaimable_size = 0;
-        int expired_count = 0;
-        int total_with_expire = 0;
-        int reclaimable_count = 0;
+        int waste_percent = (int)((reclaimable * 100ULL) / disk_size);
+        log_event("INFO", -1, NULL, 0,
+                  "[VACUUM] TRIGGERED for Recipient[%d]: reclaimable=%.2f MB of %.2f MB "
+                  "(%d%% >= %d%%), count=%d",
+                  r, reclaimable / (1024.0 * 1024.0), disk_size / (1024.0 * 1024.0),
+                  waste_percent, vacuum_threshold, rec->count);
 
-        for (int i = 0; i < rec->count; i++) {
-            size_t rec_size = 88 + rec->alerts[i].text_len +
-                              rec->alerts[i].encrypted_key_len +
-                              rec->alerts[i].iv_len + GCM_TAG_LEN + 4;
-
-            if (rec->alerts[i].expire_at != 0)
-                total_with_expire++;
-
-            bool is_time_expired = (rec->alerts[i].expire_at != 0 &&
-                                    rec->alerts[i].expire_at <= logical_now);
-            bool is_old_tombstone = (!rec->alerts[i].active &&
-                                     (logical_now - rec->alerts[i].create_at > max_alert_ttl));
-
-            if (is_time_expired)
-                expired_count++;
-
-            if (is_time_expired || is_old_tombstone) {
-                reclaimable_size += rec_size;
-                reclaimable_count++;
-            }
-        }
-
-        log_event("DEBUG", -1, NULL, 0,
-                  "[VACUUM] Recipient[%d]: expired=%d/%d (with expire_at), "
-                  "reclaimable=%d alerts / %zu bytes (%.2f MB)",
-                  r, expired_count, total_with_expire,
-                  reclaimable_count, reclaimable_size,
-                  reclaimable_size / (1024.0 * 1024.0));
-
-        /* --- Decision logic --- */
-        int waste_percent_by_size = 0;
-        if (reclaimable_size > 0 && rec->used_size > 0)
-            waste_percent_by_size = (int)((reclaimable_size * 100ULL) / rec->used_size);
-
-        int waste_percent_by_count = 0;
-        if (rec->count > 0)
-            waste_percent_by_count = (int)((rec->waste_count * 100) / rec->count);
-
-        bool should_vacuum = false;
-        const char *trigger_reason = NULL;
-
-        /* Classic path: enough physically reclaimable bytes */
-        if (waste_percent_by_size >= vacuum_threshold) {
-            should_vacuum = true;
-            trigger_reason = "reclaimable_size";
-        }
-        /* Aggressive path for large files: high waste_count even if
-           some tombstones are still young. Prevents 100+ MB bloat. */
-        else if (rec->used_size > 20 * 1024 * 1024 &&
-                 waste_percent_by_count >= vacuum_threshold) {
-            should_vacuum = true;
-            trigger_reason = "waste_count (force)";
-        }
-
-        if (should_vacuum) {
-            if (strcmp(trigger_reason, "waste_count (force)") == 0) {
-                log_event("INFO", -1, NULL, 0,
-                          "[VACUUM] TRIGGERED for Recipient[%d] via waste_count (force): "
-                          "count_waste=%d%% (threshold=%d%%), used=%.2f MB, "
-                          "waste_count=%d/%d (reclaimable_now=%.2f MB, will free what is eligible)",
-                          r, waste_percent_by_count, vacuum_threshold,
-                          rec->used_size / (1024.0 * 1024.0),
-                          rec->waste_count, rec->count,
-                          reclaimable_size / (1024.0 * 1024.0));
-            } else {
-                log_event("INFO", -1, NULL, 0,
-                          "[VACUUM] TRIGGERED for Recipient[%d] via reclaimable_size: "
-                          "size_waste=%d%% (threshold=%d%%), reclaimable=%.2f MB, "
-                          "used=%.2f MB, expired=%d",
-                          r, waste_percent_by_size, vacuum_threshold,
-                          reclaimable_size / (1024.0 * 1024.0),
-                          rec->used_size / (1024.0 * 1024.0),
-                          expired_count);
-            }
-            int sync_result = alert_db_sync(rec);
-            if (sync_result == 0) {
-                log_event("INFO", -1, NULL, 0,
-                          "[VACUUM] Successfully completed for Recipient[%d]", r);
-            } else if (sync_result == 1) {
-                log_event("INFO", -1, NULL, 0,
-                          "[VACUUM] File deleted (empty recipient) for Recipient[%d]", r);
-            } else {
-                log_event("ERROR", -1, NULL, 0,
-                          "[VACUUM] FAILED for Recipient[%d]", r);
-            }
+        int sync_result = alert_db_sync(rec);
+        if (sync_result == 0) {
+            log_event("INFO", -1, NULL, 0,
+                      "[VACUUM] Successfully completed for Recipient[%d]", r);
+        } else if (sync_result == 1) {
+            log_event("INFO", -1, NULL, 0,
+                      "[VACUUM] File deleted (empty recipient) for Recipient[%d]", r);
         } else {
-            if (reclaimable_size == 0) {
-                log_event("DEBUG", -1, NULL, 0,
-                          "[VACUUM] Recipient[%d]: SKIP - no reclaimable space "
-                          "(reclaimable=0, used_size=%zu, waste_count=%d)",
-                          r, rec->used_size, rec->waste_count);
-            } else {
-                log_event("DEBUG", -1, NULL, 0,
-                          "[VACUUM] Recipient[%d]: SKIP - size_waste=%d%% count_waste=%d%% "
-                          "< threshold %d%%",
-                          r, waste_percent_by_size, waste_percent_by_count, vacuum_threshold);
-            }
+            log_event("ERROR", -1, NULL, 0,
+                      "[VACUUM] FAILED for Recipient[%d]", r);
         }
     }
     shard_unlock(sh);

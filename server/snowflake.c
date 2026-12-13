@@ -134,3 +134,13 @@ time_t get_cluster_logical_time(void) {
     /* Фоллбэк на локальное время, если база Completely empty (Cold Start) */
     return time(NULL); 
 }
+
+/* Cluster pulse with wall-clock fallback for idle clusters: when the pulse
+ * lags more than 120s behind system time (no traffic), fall back to system
+ * time so expiry and vacuum timers keep advancing. Same guard as in add_alert_impl. */
+time_t get_cluster_logical_time_guarded(void) {
+    time_t now = time(NULL);
+    time_t pulse = get_cluster_logical_time();
+    if (pulse == 0 || now - pulse > 120) return now;
+    return pulse;
+}

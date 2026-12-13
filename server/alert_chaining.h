@@ -49,6 +49,7 @@ typedef struct Recipient {
     size_t mmap_size;
     size_t used_size;
     int waste_count;
+    time_t last_sync_time; /* logical time of the last alert_db_sync rewrite */
 } Recipient;
 
 /* ============================================================
