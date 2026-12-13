@@ -680,6 +680,11 @@ static void process_auth(int i, char *buffer) {
         
         sub->auth_state = AUTH_OK;
         sub->close_after_send = false; /* клиент будет слать SEND на том же сокете */
+
+        /* Direct contact proven: clear the bath for authenticated peers only */
+        if (sub->type == SUB_TYPE_PEER) {
+            mesh_mark_node_good(sub->ip_address);
+        }
         
         /* Peer auth is a topology event (INFO); routine client AUTH happens
          * on every listener reconnect and stays at DEBUG. */
@@ -993,6 +998,7 @@ static void process_mgmt_frame(int sub_index, char *frame) {
             }
             target->last_seen = time(NULL);
             target->status = PEER_STATUS_AUTHENTICATED;
+            mesh_mark_node_good(sub->ip_address);  /* own MGMT frame clears the bath */
             sub->node_ptr = target;
         }
 
@@ -1303,6 +1309,7 @@ void handle_command(int sub_index, char *buffer) {
         if (best) {
             best->status = PEER_STATUS_AUTHENTICATED;
             best->last_seen = time(NULL);
+            mesh_mark_node_good(sub->ip_address);
             g_conn.subscribers[sub_index].node_ptr = best;
             sub->node_ptr = best;
         }
