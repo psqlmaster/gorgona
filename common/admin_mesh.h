@@ -105,6 +105,10 @@ void mesh_update_rtt(const char *ip, double rtt_ms);
 const char* mesh_get_best_peer_ip(void);
 int* mesh_get_sorted_indices(void);
 
+/* Penalty box: bath a node after connect failures, clear on direct contact */
+void mesh_mark_node_bad(const char *ip);
+void mesh_mark_node_good(const char *ip);
+
 /* Crypto Wrappers */
 int mesh_encrypt(const uint8_t *plain, int len, uint8_t *out_cipher, uint8_t *out_iv, uint8_t *out_tag);
 uint8_t* mesh_decrypt(const uint8_t *cipher, int len, const uint8_t *iv, const uint8_t *tag, int *out_len);
