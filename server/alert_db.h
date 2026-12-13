@@ -45,4 +45,15 @@ int alert_db_revoke_by_id(Recipient *rec, uint64_t id);
 
 void alert_db_background_vacuum(void);
 
+/* Minimum reclaimable bytes that justifies a vacuum rewrite */
+#define VACUUM_MIN_RECLAIM_BYTES (1024 * 1024)
+
+/* Bytes alert_db_sync() could physically reclaim from disk right now.
+ * Counts everything on disk except records sync would keep in RAM,
+ * so expired alerts already evicted from memory are accounted too. */
+size_t alert_db_reclaimable_bytes(const Recipient *rec, size_t *disk_size_out);
+
+/* Byte-triggered compaction decision: scaled floor, percentage and cooldown */
+bool alert_db_should_compact(const Recipient *rec);
+
 #endif
