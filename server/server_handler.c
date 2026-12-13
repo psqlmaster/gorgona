@@ -177,6 +177,12 @@ void cleanup_subscriber(int index) {
         if (mesh_addr_compare(&cluster_nodes[n], disconnected_ip)) {
             cluster_nodes[n].status = PEER_STATUS_OFFLINE;
             cluster_nodes[n].metrics.last_rtt = 0.0;
+            /* Bath only handshakes that never authenticated: a drop of an
+             * established peer is transient and must not start a penalty */
+            if (sub->type == SUB_TYPE_PEER && sub->auth_state != AUTH_OK) {
+                cluster_nodes[n].metrics.fail_count++;
+                mesh_mark_node_bad(disconnected_ip);
+            }
             if (cluster_nodes[n].is_seed) {
                 /* Seed: штраф, но не обнуление. Score пересчитает recalculate. */
                 cluster_nodes[n].metrics.gorgona_score = 0.01;
@@ -411,6 +417,18 @@ void try_connect_peers() {
             auth_count++;
         }
     }
+    /* Anti-lockout: penalties use wall clock; if every candidate is in the
+     * bath and no live peer exists, ignore penalties this tick so a healed
+     * network reconnects immediately instead of waiting out the worst bath */
+    time_t now_wall = time(NULL);
+    bool all_bathed = (cluster_node_count > 0);
+    for (int k = 0; k < cluster_node_count && all_bathed; k++) {
+        if (cluster_nodes[k].status == PEER_STATUS_BANNED ||
+            cluster_nodes[k].port <= 0) continue;
+        if (cluster_nodes[k].penalty_until <= now_wall) all_bathed = false;
+    }
+    bool ignore_penalty = (all_bathed && auth_count == 0);
+
     const int MAX_OUTGOING_ATTEMPTS = 3;
     int attempts = 0;
     for (int k = 0; k < cluster_node_count && attempts < MAX_OUTGOING_ATTEMPTS; k++) {
@@ -429,7 +447,8 @@ void try_connect_peers() {
             if (has_socket) continue;  /* handshake реально идёт */
             node->status = PEER_STATUS_OFFLINE; /* сокета нет — можно снова */
         }
-        if (node->port <= 0 || node->penalty_until > logical_now) continue;
+        if (node->port <= 0) continue;
+        if (!ignore_penalty && node->penalty_until > now_wall) continue;
         /* ПРОВЕРКА 1: адрес из конфига/кэша ещё до резолва */
         if (is_local_ip(node->addr)) {
             node->status = PEER_STATUS_BANNED;
@@ -443,91 +462,88 @@ void try_connect_peers() {
             node->metrics.gorgona_score < 0.05) {
             continue;
         }
-        struct addrinfo hints, *res, *rp;
-        char port_str[12];
-        snprintf(port_str, sizeof(port_str), "%d", node->port);
-        memset(&hints, 0, sizeof(hints));
-        hints.ai_family = AF_INET;
-        hints.ai_socktype = SOCK_STREAM;
-        if (getaddrinfo(node->addr, port_str, &hints, &res) != 0) {
+        /* DNS only through the cached resolver with negative backoff:
+         * a dead name must not block this loop every tick under the lock */
+        if (node->resolved_ip[0] == '\0') {
+            mesh_resolve_node(node);
+            if (node->resolved_ip[0] == '\0') continue;
+        }
+        char resolved_ip[64];
+        strncpy(resolved_ip, node->resolved_ip, sizeof(resolved_ip) - 1);
+        resolved_ip[sizeof(resolved_ip) - 1] = '\0';
+
+        /* ПРОВЕРКА 2: закэшированный IP оказался нашим собственным */
+        if (is_local_ip(resolved_ip)) {
+            node->status = PEER_STATUS_BANNED;
+            continue;
+        }
+
+        struct sockaddr_in sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sin_family = AF_INET;
+        sa.sin_port = htons(node->port);
+        if (inet_pton(AF_INET, resolved_ip, &sa.sin_addr) != 1) continue;
+
+        int sd = socket(AF_INET, SOCK_STREAM, 0);
+        if (sd == -1) continue;
+        set_tcp_keepalive(sd);
+        fcntl(sd, F_SETFL, fcntl(sd, F_GETFL, 0) | O_NONBLOCK);
+        if (connect(sd, (struct sockaddr *)&sa, sizeof(sa)) < 0 && errno != EINPROGRESS) {
+            close(sd);
+            /* Real TCP failure: exponential bath + counter for GC eviction */
+            mesh_mark_node_bad(resolved_ip);
             node->metrics.fail_count++;
             continue;
         }
-        int sd = -1;
-        for (rp = res; rp != NULL; rp = rp->ai_next) {
-            char resolved_ip[64];
-            getnameinfo(rp->ai_addr, rp->ai_addrlen,
-                        resolved_ip, sizeof(resolved_ip), NULL, 0, NI_NUMERICHOST);
-            /* ПРОВЕРКА 2: DNS выдал наш собственный локальный IP */
-            if (is_local_ip(resolved_ip)) {
-                node->status = PEER_STATUS_BANNED;
-                continue;
-            }
-            sd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
-            if (sd == -1) continue;
-            set_tcp_keepalive(sd);
-            fcntl(sd, F_SETFL, fcntl(sd, F_GETFL, 0) | O_NONBLOCK);
-            if (connect(sd, rp->ai_addr, rp->ai_addrlen) < 0) {
-                if (errno != EINPROGRESS) {
-                    close(sd);
-                    sd = -1;
-                    continue;
+
+        /* Проверка на уже существующее соединение к этому IP */
+        bool already_linked = false;
+        for (int i = 0; i < max_clients; i++) {
+            if (g_conn.client_sockets[i] > 0 &&
+                g_conn.subscribers[i].type == SUB_TYPE_PEER &&
+                strcmp(g_conn.subscribers[i].ip_address, resolved_ip) == 0) {
+                already_linked = true;
+                if (node->is_seed &&
+                    (g_conn.subscribers[i].node_ptr == NULL ||
+                     !g_conn.subscribers[i].node_ptr->is_seed)) {
+                    g_conn.subscribers[i].node_ptr = node;
                 }
-            }
-            /* Проверка на уже существующее соединение к этому IP */
-            bool already_linked = false;
-            for (int i = 0; i < max_clients; i++) {
-                if (g_conn.client_sockets[i] > 0 &&
-                    g_conn.subscribers[i].type == SUB_TYPE_PEER &&
-                    strcmp(g_conn.subscribers[i].ip_address, resolved_ip) == 0) {
-                    already_linked = true;
-                    if (node->is_seed &&
-                        (g_conn.subscribers[i].node_ptr == NULL ||
-                         !g_conn.subscribers[i].node_ptr->is_seed)) {
-                        g_conn.subscribers[i].node_ptr = node;
-                    }
-                    if (g_conn.subscribers[i].auth_state == AUTH_OK) {
-                        node->status = PEER_STATUS_AUTHENTICATED;
-                    }
-                    break;
+                if (g_conn.subscribers[i].auth_state == AUTH_OK) {
+                    node->status = PEER_STATUS_AUTHENTICATED;
                 }
+                break;
             }
-            if (already_linked) {
-                close(sd);
-                sd = -1;
-                continue;
-            }
-            /* Регистрируем новый исходящий сокет */
-            int i = conn_slot_alloc();
-            if (i >= 0) {
-                {
-                    g_conn.client_sockets[i] = sd;
-                    conn_fd_slot_map(sd, i);
-                    Subscriber *sub = &g_conn.subscribers[i];
-                    sub->sock = sd;
-                    strncpy(sub->ip_address, resolved_ip, sizeof(sub->ip_address) - 1);
-                    sub->port = node->port;
-                    sub->type = SUB_TYPE_PEER;
-                    sub->auth_state = AUTH_SENT;
-                    sub->chain_sync_active = false;
-                    sub->chain_sync_started_at = 0;
-                    sub->chain_sync_pending = false;
-                    sub->node_ptr = node;
-                    node->status = PEER_STATUS_HANDSHAKE;
-                    char auth_msg[256];
-                    extern int port;
-                    int auth_len = snprintf(auth_msg, sizeof(auth_msg),
-                                            "AUTH|%s|%d|%d|%d",
-                                            sync_psk, max_alerts, max_alert_ttl, port);
-                    enqueue_message(i, auth_msg, (size_t)auth_len);
-                    attempts++;
-                }
-            } else {
-                close(sd);
-            }
-            break; /* один успешный rp достаточно */
         }
-        freeaddrinfo(res);
+        if (already_linked) {
+            close(sd);
+            continue;
+        }
+        /* Регистрируем новый исходящий сокет */
+        int i = conn_slot_alloc();
+        if (i >= 0) {
+            g_conn.client_sockets[i] = sd;
+            conn_fd_slot_map(sd, i);
+            Subscriber *sub = &g_conn.subscribers[i];
+            sub->sock = sd;
+            strncpy(sub->ip_address, resolved_ip, sizeof(sub->ip_address) - 1);
+            sub->port = node->port;
+            sub->type = SUB_TYPE_PEER;
+            sub->auth_state = AUTH_SENT;
+            sub->chain_sync_active = false;
+            sub->chain_sync_started_at = 0;
+            sub->chain_sync_pending = false;
+            sub->node_ptr = node;
+            node->status = PEER_STATUS_HANDSHAKE;
+            char auth_msg[256];
+            extern int port;
+            int auth_len = snprintf(auth_msg, sizeof(auth_msg),
+                                    "AUTH|%s|%d|%d|%d",
+                                    sync_psk, max_alerts, max_alert_ttl, port);
+            enqueue_message(i, auth_msg, (size_t)auth_len);
+            attempts++;
+        } else {
+            close(sd);
+        }
     }
     free(sorted);
     srv_leave();
@@ -783,12 +799,21 @@ static void handle_text_line(int i, Subscriber *sub, int sd) {
                                                         state_str = "DEAD";
                                                     }
 
+                                                    /* Age of the last direct contact: "WAIT 3d"
+                                                     * is honest where bare WAIT hid month-old corpses */
+                                                    char age_str[32];
+                                                    long age_sec = (long)(time(NULL) - node->last_seen);
+                                                    if (node->last_seen == 0) snprintf(age_str, sizeof(age_str), "never");
+                                                    else if (age_sec < 3600)  snprintf(age_str, sizeof(age_str), "%ldm", age_sec / 60);
+                                                    else if (age_sec < 86400) snprintf(age_str, sizeof(age_str), "%ldh", age_sec / 3600);
+                                                    else snprintf(age_str, sizeof(age_str), "%ldd", age_sec / 86400);
+
                                                     pos += snprintf(status_msg + pos, sizeof(status_msg) - pos,
-                                                        "  [%-40s:%-5d] Score: %.2f | RTT: %6.1f ms | Spd: %6.1f KB/s | %s [%s]\n",
+                                                        "  [%-40s:%-5d] Score: %.2f | RTT: %6.1f ms | Spd: %6.1f KB/s | %s [%s %s]\n",
                                                         display_addr, node->port, node->metrics.gorgona_score,
                                                         node->metrics.last_rtt, node->metrics.rolling_avg_speed / 1024.0,
                                                         node->is_seed ? "SEED" : (node->is_cached ? "CACHE" : "PEX "),
-                                                        state_str);
+                                                        state_str, age_str);
                                                 }
                                                 free(sorted_idx);
                                             }

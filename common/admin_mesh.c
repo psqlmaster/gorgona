@@ -141,10 +141,27 @@ void mesh_get_hmac(const uint8_t *nonce, uint8_t *out_hmac) {
     HMAC(EVP_sha256(), mgmt_key, MGMT_K_LEN, nonce, CHALLENGE_LEN, out_hmac, &len);
 }
 
+static void init_speed_trackers(void);
+
 void mesh_recalculate_scores() {
     time_t now = time(NULL);
     extern int sync_interval;
     static time_t last_dns_retry = 0;
+
+    /* Decay the stored speed metric itself (stepwise from the last decay),
+     * so status Spd tells the truth for nodes silent for hours */
+    init_speed_trackers();
+    for (int i = 0; i < cluster_node_count && i < CLUSTER_MAX_NODES; i++) {
+        SpeedTracker *t = &speed_trackers[i];
+        if (t->last_update_time == 0) continue;
+        uint64_t idle_sec = (uint64_t)now - t->last_update_time;
+        if (idle_sec > 5) {
+            double decayed = t->last_reported_speed * pow(0.5, (double)idle_sec / 10.0);
+            t->last_reported_speed = decayed;
+            cluster_nodes[i].metrics.rolling_avg_speed = decayed;
+            t->last_update_time = (uint64_t)now;
+        }
+    }
     bool should_retry_dns = (now - last_dns_retry > 10);
     /* One blocking lookup per pass: this runs from the conn thread main loop
      * (try_connect_peers) and from mesh_get_best_peer_ip(), so a whole table
@@ -338,11 +355,15 @@ void mesh_run_garbage_collector() {
         bool evict = false;
         /* SEED nodes have COMPLETE IMMUNITY — never evict */
         if (n->is_seed) {
-            /* Just reset score if offline, but KEEP the entry */
+            /* Just reset score if offline, but KEEP the entry and its bath */
             if (now - n->last_seen > sync_interval * 3) {
                 n->status = PEER_STATUS_OFFLINE;
                 n->metrics.gorgona_score = 0.01;  /* Keep minimal score */
-                n->penalty_until = 0;
+                long age = (long)(now - n->last_seen);
+                if (age > 86400 && (age % 3600) < sync_interval) {
+                    log_event("WARN", -1, n->addr, n->port,
+                              "L2 Mesh: seed unreachable for %ld days", age / 86400);
+                }
             }
             i++;
             continue;
@@ -457,7 +478,8 @@ void mesh_discover_nodes(const char *payload, const char *sender_ip) {
             }
             
             if (match) {
-                n->last_seen = time(NULL);
+                /* Gossip mention is not direct contact: keep last_seen intact,
+                 * liveness is proven only by the node's own MGMT frames */
                 if (n->resolved_ip[0] == '\0' && incoming_resolved[0] != '\0') {
                     strncpy(n->resolved_ip, incoming_resolved, sizeof(n->resolved_ip) - 1);
                 }
@@ -524,7 +546,9 @@ void mesh_mark_node_bad(const char *ip) {
                 cluster_nodes[i].status = PEER_STATUS_OFFLINE;
             }
             cluster_nodes[i].consecutive_fails++;
-            int delay = 30 * (1 << (cluster_nodes[i].consecutive_fails - 1));
+            int shift = cluster_nodes[i].consecutive_fails - 1;
+            if (shift > 7) shift = 7;   /* keep the shift defined, cap below */
+            int delay = 30 * (1 << shift);
             if (delay > 3600) delay = 3600; 
             cluster_nodes[i].penalty_until = time(NULL) + delay;
         }
@@ -538,6 +562,8 @@ void mesh_mark_node_good(const char *ip) {
             cluster_nodes[i].consecutive_fails = 0;
             cluster_nodes[i].penalty_until = 0;
             cluster_nodes[i].status = PEER_STATUS_AUTHENTICATED;
+            cluster_nodes[i].metrics.fail_count = 0;
+            cluster_nodes[i].last_seen = time(NULL);
         }
     }
 }
