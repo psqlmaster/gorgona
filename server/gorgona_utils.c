@@ -352,6 +352,7 @@ void storage_reset_chain(const unsigned char *pubkey_hash) {
     }
     rec->count = 0;
     rec->last_hash = 0;
+    rec->chain_dirty = false;
     rec->waste_count = 0;
     if (use_disk_db) {
         alert_db_sync(rec);
@@ -440,6 +441,7 @@ void clean_expired_alerts_logic(Recipient *rec, time_t reference_time) {
             i++;
         }
     }
+    if (changes_made > 0) rec->chain_dirty = true;
     if (use_disk_db && changes_made > 0) {
         int waste_limit = (max_alerts * vacuum_threshold) / 100;
          /* We call sync if: 
@@ -473,6 +475,7 @@ void remove_oldest_alert(Recipient *rec) {
     memmove(&rec->alerts[oldest_idx], &rec->alerts[oldest_idx + 1], 
             sizeof(Alert) * (rec->count - oldest_idx - 1));
     rec->count--;
+    rec->chain_dirty = true; /* head moved: survivors need a re-anchor pass */
     int waste_limit = (max_alerts * vacuum_threshold) / 100;
     bool should_vacuum = false;
     if (use_disk_db) {
@@ -544,7 +547,13 @@ static int add_alert_impl(const unsigned char *pubkey_hash, time_t unlock_at, ti
     
     /* Защита от "вечных" алертов.
        Если клиент передал 0 или время уже истекло, применяем дефолтный TTL. */
-    if (expire_at == 0 || expire_at <= cluster_now) {
+    if (forced_id != 0) {
+        /* Replicated insert: never resurrect an expired alert, a lagging
+         * peer would revive a dead tail and fork the chains again */
+        if (expire_at != 0 && expire_at <= (cluster_now - REPL_EXPIRE_GRACE_SEC)) {
+            return -4;
+        }
+    } else if (expire_at == 0 || expire_at <= cluster_now) {
         expire_at = local_ttl_limit;
     } else if (expire_at > local_ttl_limit) {
         expire_at = local_ttl_limit;
@@ -661,7 +670,9 @@ static int add_alert_impl(const unsigned char *pubkey_hash, time_t unlock_at, ti
     memcpy(alert->tag, decoded_tag, (new_tag_len < 16) ? new_tag_len : 16);
     alert->active = is_active; 
 
-    /* A Single Point for Calculating Chain Hashes (Chain Healing + conditional re-chaining) */
+    /* Refresh survivors' hashes if removals invalidated them, so the new
+     * link continues a chain that is current for this exact set */
+    if (rec->chain_dirty) alert_chain_recompute_all(rec);
     alert_chain_process_insertion(rec, alert, remote_prev_hash, remote_curr_hash);
 
     /* Finalize State */
@@ -1131,6 +1142,9 @@ void run_global_maintenance(void) {
                 continue;
             }
         }
+        /* Coalesced chain refresh: one re-anchor pass per cycle regardless of
+         * how many alerts expired or were evicted from this window */
+        if (rec->chain_dirty) alert_chain_recompute_all(rec);
         i++;
     }
     shard_unlock(sh);
