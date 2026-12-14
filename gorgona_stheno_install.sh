@@ -56,6 +56,7 @@ sudo docker run -d \
   --restart unless-stopped \
   -v /etc/gorgona:/etc/gorgona \
   -v /var/lib/gorgona:/var/lib/gorgona \
+  -v /var/log/gorgona:/var/log/gorgona \
   "${IMAGE}"
 # ---------------------------------------------------------------------------
 # Clean up dangling images
