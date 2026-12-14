@@ -150,8 +150,8 @@ void cleanup_subscriber(int index) {
               "cleanup_subscriber: type=%d auth=%d",
               g_conn.subscribers[index].type, g_conn.subscribers[index].auth_state);
     Subscriber *sub = &g_conn.subscribers[index];
-    /* We synchronize the port before the structure is used */
-    if (sub->node_ptr && sub->node_ptr->port > 0) {
+    /* Sync the logical port for peers only; clients keep their real source port */
+    if (sub->type == SUB_TYPE_PEER && sub->node_ptr && sub->node_ptr->port > 0) {
         sub->port = sub->node_ptr->port;
     }
     /* [LAYER 2 INTEGRATION] 
@@ -360,7 +360,7 @@ static void process_out_locked(int sub_index, int sd) {
 
     /* Handle graceful shutdown after sending requested info (like 'info' or 'version') */
     if (g_conn.subscribers[sub_index].out_head == NULL && g_conn.subscribers[sub_index].close_after_send) {
-        if (sub->node_ptr && sub->node_ptr->port > 0) {
+        if (sub->type == SUB_TYPE_PEER && sub->node_ptr && sub->node_ptr->port > 0) {
             sub->port = sub->node_ptr->port;
         }
         if (verbose) {
@@ -1078,7 +1078,7 @@ static void process_client_input(int i, int sd, int server_fd) {
                         sub->rb_pos = 0;
                     } else if (rn == 0) {
                                 /* Connection closed by client while idle */
-                                if (sub->node_ptr && sub->node_ptr->port > 0) {
+                                if (sub->type == SUB_TYPE_PEER && sub->node_ptr && sub->node_ptr->port > 0) {
                                     sub->port = sub->node_ptr->port;
                                 } 
                                 if (sub->type == SUB_TYPE_PEER && sub->auth_state == AUTH_OK) {
@@ -1110,7 +1110,7 @@ static void process_client_input(int i, int sd, int server_fd) {
                     }
                 } else if (pr == 0) {
                                 /* Connection closed by client while idle */
-                                if (sub->node_ptr && sub->node_ptr->port > 0) {
+                                if (sub->type == SUB_TYPE_PEER && sub->node_ptr && sub->node_ptr->port > 0) {
                                     sub->port = sub->node_ptr->port;
                                 } 
                                 if (sub->type == SUB_TYPE_PEER && sub->auth_state == AUTH_OK) {
@@ -1505,13 +1505,14 @@ void run_server(int server_fd) {
 
                         /* [NODE LINKING & PORT AUTO-CORRECTION]
                          * Bind a pointer to the mesh node and take the logical port. */
+                        /* Keep the real source port; the logical peer port is
+                         * applied once the connection authenticates as a peer. */
                         int display_port = ntohs(address.sin_port);
                         srv_enter();
                         g_conn.subscribers[i].node_ptr = NULL;
                         for (int n = 0; n < cluster_node_count; n++) {
                             if (mesh_addr_compare(&cluster_nodes[n], g_conn.subscribers[i].ip_address)) {
                                 g_conn.subscribers[i].node_ptr = &cluster_nodes[n];
-                                if (cluster_nodes[n].port > 0) display_port = cluster_nodes[n].port;
                                 break;
                             }
                         }

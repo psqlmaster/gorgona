@@ -629,12 +629,9 @@ static void process_auth(int i, char *buffer) {
     else {
         /* Authentication Success Path */
         if (peer_max_alerts == 0) {
-            /* Standard Binary Client */
+            /* Standard Binary Client: keep the real source port in logs,
+             * the logical peer port is only meaningful for SUB_TYPE_PEER. */
             sub->type = SUB_TYPE_CLIENT;
-            
-            if (sub->node_ptr && sub->node_ptr->port > 0) {
-                sub->port = sub->node_ptr->port;
-            }
         } else {
             /* Full Mesh Peer (Server) */
             sub->type = SUB_TYPE_PEER;
@@ -661,8 +658,13 @@ static void process_auth(int i, char *buffer) {
         sub->auth_state = AUTH_OK;
         sub->close_after_send = false; /* клиент будет слать SEND на том же сокете */
         
-        log_event("INFO", sub->sock, sub->ip_address, sub->port, "Auth OK [%s]", 
-                  (sub->type == SUB_TYPE_PEER) ? "Mesh Peer" : "Binary Client");
+        /* Peer auth is a topology event (INFO); routine client AUTH happens
+         * on every listener reconnect and stays at DEBUG. */
+        if (sub->type == SUB_TYPE_PEER) {
+            log_event("INFO", sub->sock, sub->ip_address, sub->port, "Auth OK [Mesh Peer]");
+        } else {
+            log_event("DEBUG", sub->sock, sub->ip_address, sub->port, "Auth OK [Binary Client]");
+        }
         
         /* Symmetric strictly-formatted response */
         char resp[128];
