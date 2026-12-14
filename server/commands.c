@@ -111,6 +111,37 @@ static void process_get_chain_sample(int i, char *buffer) {
     free(raw_hash); free(copy);
 }
 
+/* Cooldown-guarded chain reset + full re-pull for one recipient. Shared by
+ * the window-exhausted and hash-mismatch paths of process_chain_sample. */
+static void request_full_sync(int i, Subscriber *sub, const unsigned char *raw_hash,
+                              const char *hash_b64, time_t logical_now, const char *reason) {
+    static time_t last_full_sync[64] = {0};
+    static unsigned char last_full_hashes[64][PUBKEY_HASH_LEN];
+    static int full_sync_idx = 0;
+    bool allow_full = true;
+    for (int k = 0; k < 64; k++) {
+        if (memcmp(last_full_hashes[k], raw_hash, PUBKEY_HASH_LEN) == 0) {
+            if (logical_now - last_full_sync[k] < 45) {
+                allow_full = false;
+            }
+            break;
+        }
+    }
+    if (!allow_full) return;
+    memcpy(last_full_hashes[full_sync_idx], raw_hash, PUBKEY_HASH_LEN);
+    last_full_sync[full_sync_idx] = logical_now;
+    full_sync_idx = (full_sync_idx + 1) % 64;
+    /* Wipe the local branch before re-pulling so donor alerts are not
+     * dropped as duplicates by the id dedup */
+    storage_reset_chain(raw_hash);
+    char req[512];
+    int req_len = snprintf(req, sizeof(req), "SYNC_REC|%s", hash_b64);
+    enqueue_message(i, req, (size_t)req_len);
+    log_event("WARN", sub->sock, sub->ip_address, sub->port,
+              "Chain Sync: %s for %s. Resetting local chain and requesting Full Sync.",
+              reason, hash_b64);
+}
+
 /* === ИЗМЕНЕНО: защита от Full Sync storm ===
  * Добавлен static cooldown на SYNC_REC для каждого recipient.
  * Full Sync разрешён не чаще 1 раза в 45 секунд на один ключ.
@@ -145,7 +176,9 @@ static void process_chain_sample(int i, char *buffer) {
     uint64_t ancestor_id = 0;
     char *pair;
     int received_pairs = 0;
-    /* Поиск общего предка */
+    int seen_mismatch = 0; /* same id present locally with a different hash */
+    int seen_missing  = 0; /* sample id not present in our window */
+    /* Поиск общего предка + классификация расхождения сэмпла */
     while ((pair = strtok(NULL, "|")) != NULL) {
         char *colon = strchr(pair, ':');
         if (!colon) continue;
@@ -156,14 +189,23 @@ static void process_chain_sample(int i, char *buffer) {
         int local_idx = find_alert_index_by_id(rec, r_id);
         if (local_idx != -1) {
             if (rec->alerts[local_idx].curr_hash == r_hash) {
-                ancestor_id = r_id;
-                break;
+                if (ancestor_id == 0) ancestor_id = r_id;
+            } else {
+                seen_mismatch = 1;
             }
+        } else {
+            seen_missing = 1;
         }
     }
 //    time_t now = time(NULL);
     time_t logical_now = get_cluster_logical_time();
-    if (ancestor_id > 0) {
+    if (seen_mismatch && !seen_missing) {
+        /* Every sampled id exists on both sides, some hashes differ, and
+         * there is nothing to backfill: range sync would dedup every resend
+         * with -4 forever. The chain is frozen-diverged, reset and re-pull. */
+        request_full_sync(i, sub, raw_hash, hash_b64, logical_now,
+                          "hash mismatch without gaps");
+    } else if (ancestor_id > 0) {
         /* Общий предок найден -> Range Sync */
         static time_t last_range_sync[64] = {0};
         static unsigned char last_range_hashes[64][PUBKEY_HASH_LEN];
@@ -212,33 +254,8 @@ static void process_chain_sample(int i, char *buffer) {
             }
         } else {
             /* Пролистали всё окно max_alerts, предка нет -> Full Sync */
-            static time_t last_full_sync[64] = {0};
-            static unsigned char last_full_hashes[64][PUBKEY_HASH_LEN];
-            static int full_sync_idx = 0;
-            bool allow_full = true;
-            for (int k = 0; k < 64; k++) {
-                if (memcmp(last_full_hashes[k], raw_hash, PUBKEY_HASH_LEN) == 0) {
-                    if (logical_now - last_full_sync[k] < 45) {
-                        allow_full = false;
-                    }
-                    break;
-                }
-            }
-            if (allow_full) {
-                memcpy(last_full_hashes[full_sync_idx], raw_hash, PUBKEY_HASH_LEN);
-                last_full_sync[full_sync_idx] = logical_now;
-                full_sync_idx = (full_sync_idx + 1) % 64;
-                /* === СБРОС РАССИНХРОНИЗИРОВАННОЙ ЦЕПОЧКИ === 
-                 * Так как расхождение превысило окно max_alerts, наша локальная
-                 * ветка необратимо повреждена. Очищаем её перед скачиванием эталона,
-                 * чтобы входящие алерты от донора не отбрасывались как дубликаты! */
-                storage_reset_chain(raw_hash);
-                char req[512];
-                int req_len = snprintf(req, sizeof(req), "SYNC_REC|%s", hash_b64);
-                enqueue_message(i, req, (size_t)req_len);
-                log_event("WARN", sub->sock, sub->ip_address, sub->port, 
-                          "Chain Sync: Divergence exceeds window for %s. Resetting local chain and requesting Full Sync.", hash_b64);
-            }
+            request_full_sync(i, sub, raw_hash, hash_b64, logical_now,
+                              "divergence exceeds window");
         }
     }
     free(raw_hash);

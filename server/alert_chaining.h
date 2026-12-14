@@ -43,6 +43,7 @@ typedef struct Recipient {
     /* Chain tracking */
     uint64_t last_hash;    /* Хеш самого свежего алерта */
     uint64_t genesis_id;   /* ID первого алерта в окне (для контроля разрывов) */
+    bool chain_dirty;      /* survivors' hashes are stale after a removal */
     /* mmap specific fields */
     int fd;
     void *mmap_ptr;
@@ -63,10 +64,9 @@ uint64_t alert_chain_compute_content(const Alert *a);
 uint64_t alert_chain_compute_link(uint64_t id, uint64_t prev_h, uint64_t cont_h);
 
 /*
- * Главная функция вставки с учётом Chain Healing.
- * Если remote_curr_hash != 0 — доверяем хешам пира (репликация).
- * Иначе считаем локально (SEND от клиента).
- * Re-chaining хвоста выполняется ТОЛЬКО для локальных вставок.
+ * Главная функция вставки. Remote hashes are accepted for API compatibility
+ * but ignored: the chain is a pure function of the sorted set, so the local
+ * computation always matches every other node holding the same set.
  */
 void alert_chain_process_insertion(Recipient *rec, Alert *new_alert,
                                    uint64_t remote_prev_hash,
