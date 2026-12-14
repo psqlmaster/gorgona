@@ -125,6 +125,31 @@ done
 
 An alert sent from one node should come back on every other node.
 
+## Listening on existing keys
+
+The keys live inside the containers (`/etc/gorgona/*.key`), so run the client
+there; the host's `/etc/gorgona` does not have them. The mounted client config
+points to `127.0.0.1`, i.e. the node's own daemon.
+
+```bash
+C="docker compose -f /root/gorgona-testbed/test/docker/docker-compose.yml"
+# one specific key (hash, .pub or .key form all resolve)
+$C exec -T node-a gorgona listen new 'BvyN0ACOwCg='
+# ALL keys found in the container's conf_dir: omit the hash, the client
+# subscribes globally and decrypts whatever it holds a .key for
+$C exec -T node-a gorgona listen new
+# which keys exist on the node
+$C exec -T node-a sh -c "ls /etc/gorgona/*.key"
+```
+
+Notes: `listen new` only streams alerts that arrive after connect (the client
+watermark in `/var/lib/gorgona/history.log` also filters what this data_dir
+has already seen; `rm -rf` it to re-read). Storage is RAM except node-e, so
+after a container recreate the windows are empty until sync refills them and
+generated keys are gone (node-e keeps both on its volume). When piping the
+output to a file or grep, stdout is block-buffered: lines appear only when
+the buffer flushes or the process exits, use `stdbuf -oL` if you need it live.
+
 ## Chain hash consistency
 
 `hash_check.sh` compares the hash chain of one key across all five nodes:
@@ -133,6 +158,28 @@ every alert ID must carry the same "Hash in the chain" everywhere.
 ```bash
 ./test/docker/hash_check.sh [KEY] [COUNT]   # default: newest key on node-a, last 20
 ```
+
+Two rules are checked: the strict tail diff against node-a, and a common-id
+rule - any Alert ID present on several nodes must carry exactly one hash
+everywhere, even when the nodes' windows differ in which transient alerts
+they still retain (the production zpPVK9fbEqo= signature).
+
+## Heartbeat divergence regression
+
+`divergence_test.sh` replays the production incident deterministically: a
+heartbeat whose TTL expires while one node is cut off from the mesh. The
+victim cleans the expired predecessor on its own tick, the origin appends
+the next heartbeat after it (still alive there), and the late delivery forks
+the chain: one Alert ID, two hashes. Current code FAILS this test - nothing
+rewrites an existing id (storage_add_alert dedups with -4) and SYNC_CHAIN
+compares only tip+count.
+
+```bash
+./test/docker/divergence_test.sh [TTL_PREV]   # default 45s, run takes ~3 min
+```
+
+The test rewrites node configs (sync_interval/chain_audit_interval), restarts
+the mesh and restores everything on exit.
 
 ## Storage coverage
 

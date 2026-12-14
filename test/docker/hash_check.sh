@@ -25,9 +25,22 @@ for n in $NODES; do
     sort -k1,1n -u -o "$TMP/$n" "$TMP/$n"
 done
 
+# Rule (heartbeat regression, see divergence_test.sh): any Alert ID present
+# on several nodes must carry exactly one hash everywhere, even when the
+# nodes' windows differ in which transient alerts they still retain.
+CROSS=$(cat "$TMP"/node-* | sort -u | awk '
+    { if (!($1 in h)) h[$1]=$2; else if (h[$1] != $2) bad[$1]=1 }
+    END { for (id in bad) print id }' | sort -n)
+
 REF="$TMP/node-a"
 [ -s "$REF" ] || { echo "FAIL node-a returned no alerts"; exit 1; }
 FAIL=0
+if [ -n "$CROSS" ]; then
+    echo "FAIL common-id hash divergence ($(echo "$CROSS" | wc -l) ids differ across nodes):"
+    ID=$(echo "$CROSS" | head -1)
+    grep -H "^$ID " "$TMP"/node-*
+    FAIL=1
+fi
 for n in $NODES; do
     if diff -q "$REF" "$TMP/$n" >/dev/null; then
         echo "PASS $n hashes match ($(wc -l < "$REF") alerts)"
@@ -38,5 +51,5 @@ for n in $NODES; do
     fi
 done
 
-[ $FAIL -eq 0 ] && echo "HASH CHECK: OK" || echo "HASH CHECK: FAILED"
+[ $FAIL -eq 0 ] && echo "HASH CHECK: OK (incl. common-id rule)" || echo "HASH CHECK: FAILED"
 exit $FAIL
