@@ -596,16 +596,16 @@ static int add_alert_impl(const unsigned char *pubkey_hash, time_t unlock_at, ti
     /* 3. DETERMINISTIC HOUSEKEEPING 
      *  Note: This is critical to perform BEFORE insertion to maintain array integrity. */
     /* clean_expired_alerts_logic(rec, cluster_now); */  /* Moved to run_global_maintenance() for cluster-wide consistency */
-    if (forced_id == 0) {
-        while (rec->count >= max_alerts && rec->count > 0) {
-            remove_oldest_alert(rec);
-        }
-    } else {
-        /* For replicated alerts, allow slight overflow (e.g., up to 10% over limit) to ensure they can be inserted and synced before cleanup. */
-        int soft_limit = max_alerts + (max_alerts / 10);
-        while (rec->count > soft_limit && rec->count > 0) {
-            remove_oldest_alert(rec);
-        }
+    /* Eviction must be identical for local-origin and replicated inserts.
+     * The chain hash is a pure function of the retained set, so every node
+     * has to keep exactly the same top-max_alerts by id. The old replica-only
+     * soft_limit (max_alerts*1.1) let replicas hold more alerts than the
+     * origin on a saturated window: different set size and membership meant
+     * common ids carried different hashes forever, range sync could not fix
+     * it (the sets genuinely differed) and full reset never triggered (there
+     * were always missing ids). That was the production CW+DFHESGVw= churn. */
+    while (rec->count >= max_alerts && rec->count > 0) {
+        remove_oldest_alert(rec);
     }
 
     /* Anti-Replay Layer 1: Staleness Check (Local clients only) */
@@ -614,8 +614,7 @@ static int add_alert_impl(const unsigned char *pubkey_hash, time_t unlock_at, ti
         return -1;
     }
 
-    /* Replicated inserts may exceed the initial capacity up to the soft
-     * limit; grow the array so the insertion shift stays in bounds. */
+    /* Grow the array when needed so the insertion shift stays in bounds. */
     if (rec->count + 1 > rec->capacity) {
         int new_cap = rec->capacity * 2;
         if (new_cap < rec->count + 1) new_cap = rec->count + 1;
