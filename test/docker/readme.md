@@ -170,9 +170,9 @@ they still retain (the production zpPVK9fbEqo= signature).
 heartbeat whose TTL expires while one node is cut off from the mesh. The
 victim cleans the expired predecessor on its own tick, the origin appends
 the next heartbeat after it (still alive there), and the late delivery forks
-the chain: one Alert ID, two hashes. Current code FAILS this test - nothing
-rewrites an existing id (storage_add_alert dedups with -4) and SYNC_CHAIN
-compares only tip+count.
+the chain: one Alert ID, two hashes. Healed by the pure-function chain plus
+the reset-on-"hash-mismatch-without-gaps" path (gorgonad-v3.5.15): the test is
+green and guards against reintroducing the freeze.
 
 ```bash
 ./test/docker/divergence_test.sh [TTL_PREV]   # default 45s, run takes ~3 min
@@ -180,6 +180,27 @@ compares only tip+count.
 
 The test rewrites node configs (sync_interval/chain_audit_interval), restarts
 the mesh and restores everything on exit.
+
+## Saturated-window eviction regression
+
+`saturation_test.sh` replays the production CW+DFHESGVw= churn: a high-volume
+key whose window is pinned full at `max_alerts`. The old code evicted with two
+different policies - the origin trimmed to exactly `max_alerts`, replicas were
+allowed up to `max_alerts*1.1` (a soft limit meant to survive catch-up sync).
+On a saturated window that made replicas hold more alerts than the origin, so
+common ids carried different hashes forever; range sync could not fix it (the
+sets genuinely differed) and full reset never fired (there were always missing
+ids). The test forces a tiny `max_alerts`, streams one key past the cap, and
+flaps a link to seed the fork. Fixed by evicting to a uniform window cap for
+local and replicated inserts alike (gorgonad-v3.5.16): every node keeps the
+same top-N by id, so hashes converge deterministically with zero resets.
+
+```bash
+./test/docker/saturation_test.sh [MAXA] [DURATION]   # default 20 180, run takes ~4 min
+```
+
+The test rewrites node configs (max_alerts/sync_interval/chain_audit_interval),
+restarts the mesh and restores everything on exit.
 
 ## Storage coverage
 
