@@ -716,7 +716,12 @@ static int add_alert_impl(const unsigned char *pubkey_hash, time_t unlock_at, ti
               ph_b64 ? ph_b64 : "UNKNOWN",
               is_backfill ? "backfilled" : "appended",
               insert_pos, 
-              alert->curr_hash); 
+              /* Log the window-independent content hash, not the chain link: 
+               * curr_hash depends on which alerts each node happened to hold at
+               * append time, so the same id logged different hashes across nodes
+               * (and kept them in history) even after the live chain converged. 
+               * content_hash = f(id, payload) is identical everywhere. */
+              alert->content_hash); 
     if (ph_b64) free(ph_b64);
 
     return insert_pos;
