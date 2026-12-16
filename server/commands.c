@@ -91,6 +91,7 @@ static void process_get_chain_sample(int i, char *buffer) {
     int limit = atoi(limit_str);
     size_t hlen;
     unsigned char *raw_hash = base64_decode(hash_b64, &hlen);
+    if (raw_hash) storage_chain_ensure_fresh(raw_hash);
     const Recipient *rec = storage_find_chain(raw_hash);
 
     if (rec && rec->count > 0) {
@@ -167,6 +168,7 @@ static void process_chain_sample(int i, char *buffer) {
         free(rest);
         return;
     }
+    storage_chain_ensure_fresh(raw_hash);
     const Recipient *rec = storage_find_chain(raw_hash);
     if (!rec || rec->count == 0) { 
         free(raw_hash); 
@@ -191,7 +193,7 @@ static void process_chain_sample(int i, char *buffer) {
             if (rec->alerts[local_idx].curr_hash == r_hash) {
                 if (ancestor_id == 0) ancestor_id = r_id;
             } else {
-                seen_mismatch = 1;
+                seen_mismatch++;
             }
         } else {
             seen_missing = 1;
@@ -199,10 +201,13 @@ static void process_chain_sample(int i, char *buffer) {
     }
 //    time_t now = time(NULL);
     time_t logical_now = get_cluster_logical_time();
-    if (seen_mismatch && !seen_missing) {
-        /* Every sampled id exists on both sides, some hashes differ, and
-         * there is nothing to backfill: range sync would dedup every resend
-         * with -4 forever. The chain is frozen-diverged, reset and re-pull. */
+    if (seen_mismatch >= 2 && !seen_missing && ancestor_id == 0) {
+        /* Only escalate to a destructive full reset when the divergence is
+         * strongly corroborated: at least two sampled ids disagree, none are
+         * missing, and not even one common ancestor matched. With hashes kept
+         * fresh (storage_chain_ensure_fresh) equal sets can no longer differ,
+         * so a lone mismatch is treated as a transient or set difference and
+         * left to range sync instead of wiping and re-pulling the whole window. */
         request_full_sync(i, sub, raw_hash, hash_b64, logical_now,
                           "hash mismatch without gaps");
     } else if (ancestor_id > 0) {
@@ -341,6 +346,7 @@ void mesh_request_chain_sync(int sub_index) {
         StorageCtx *st = &g_shards[sh].storage;
         Recipient *rec = &st->recipients[r];
         if (rec->count == 0) continue;
+        storage_chain_ensure_fresh(rec->hash);
         char *hash_b64 = base64_encode(rec->hash, PUBKEY_HASH_LEN);
         if (!hash_b64) continue;
         char sync_cmd[512];
@@ -1142,6 +1148,7 @@ static void process_sync_chain(int i, char *buffer) {
     uint64_t remote_last_id   = strtoull(id_str, NULL, 10);
     uint64_t remote_last_hash = strtoull(hash_str, NULL, 10);
     int remote_count = (count_str) ? atoi(count_str) : -1;
+    storage_chain_ensure_fresh(raw_hash);
     const Recipient *rec = storage_find_chain(raw_hash);
     if (rec && rec->count > 0) {
         Alert *my_last = &rec->alerts[rec->count - 1];

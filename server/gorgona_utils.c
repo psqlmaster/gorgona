@@ -344,6 +344,17 @@ const Recipient *storage_find_chain(const unsigned char *hash) {
     return find_recipient(hash);
 }
 
+/* Recompute a recipient's chain if an expired cleanup left it dirty, so any
+ * caller about to read or advertise chain hashes sees a fresh tip. Without
+ * this the coalesced re-anchor (one pass per maintenance cycle) lets a node
+ * briefly expose a stale survivor hash while its set already matches a peer,
+ * which the chain audit misreads as "hash mismatch without gaps" and answers
+ * with a needless full reset + window re-pull. */
+void storage_chain_ensure_fresh(const unsigned char *pubkey_hash) {
+    Recipient *rec = find_recipient(pubkey_hash);
+    if (rec && rec->chain_dirty) alert_chain_recompute_all(rec);
+}
+
 void storage_reset_chain(const unsigned char *pubkey_hash) {
     Recipient *rec = find_recipient(pubkey_hash);
     if (!rec) return;
