@@ -227,6 +227,8 @@ void free_alert(Alert *alert);
 /* Read-only chain accessor for code outside this module; mutations go
  * through storage_add_alert/storage_revoke_victim only. */
 const Recipient *storage_find_chain(const unsigned char *hash);
+/* Recompute-if-dirty before reading/advertising chain hashes (see .c). */
+void storage_chain_ensure_fresh(const unsigned char *pubkey_hash);
 int storage_revoke_victim(const unsigned char *pubkey_hash, uint64_t victim_id);
 /* Drop the whole local chain (used before full-sync download from a donor). */
 void storage_reset_chain(const unsigned char *pubkey_hash);
