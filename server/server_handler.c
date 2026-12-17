@@ -5,6 +5,7 @@
 */
 
 #include "commands.h"
+#include "common.h"
 #include "events.h"
 #include "gorgona_utils.h"
 #include <pthread.h>
@@ -21,6 +22,7 @@
 #include "metrics.h"
 #include "alert_db.h"
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -97,6 +99,12 @@ static void srv_lock_init(void) {
     pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
     pthread_mutex_init(&g_srv_lock, &a);
     pthread_mutexattr_destroy(&a);
+}
+
+/* Child side of the metrics fork: only the forking thread survives, so a lock
+ * owned by another thread at fork time would never be released there. */
+void srv_lock_reinit(void) {
+    srv_lock_init();
 }
 
 static void core_wake_conn_if_needed(void) {
@@ -200,7 +208,7 @@ void cleanup_subscriber(int index) {
     g_conn.subscribers[index].sock = 0;
     g_conn.subscribers[index].type = SUB_TYPE_CLIENT;
     g_conn.subscribers[index].auth_state = AUTH_NONE;
-    g_conn.subscribers[index].last_repl_id = 0;
+    g_conn.subscribers[index].peer_max_id = 0;
     g_conn.subscribers[index].chain_sync_active = false;
     g_conn.subscribers[index].chain_sync_started_at = 0;
     g_conn.subscribers[index].chain_sync_pending = false;
@@ -559,6 +567,274 @@ void try_connect_peers() {
 #define RL_MSG  1   /* binary prefix complete, payload state next */
 #define RL_EXIT 2   /* connection closed or reading must stop */
 
+/* Human readable age: 45s, 12m, 5h, 65d */
+static void fmt_age(time_t sec, char *out, size_t n) {
+    if (sec < 0) sec = 0;
+    if (sec < 3600)           snprintf(out, n, "%lds", (long)sec);
+    else if (sec < 86400)     snprintf(out, n, "%ldm", (long)sec / 60);
+    else if (sec < 86400 * 7) snprintf(out, n, "%ldh", (long)sec / 3600);
+    else                      snprintf(out, n, "%ldd", (long)sec / 86400);
+}
+
+/* UTC timestamp for humans; "never" when the field was never set */
+static void fmt_utc(time_t ts, char *out, size_t n) {
+    if (ts == 0) { snprintf(out, n, "never"); return; }
+    struct tm tm_res;
+    if (gmtime_r(&ts, &tm_res)) strftime(out, n, "%Y-%m-%d %H:%M:%S UTC", &tm_res);
+    else snprintf(out, n, "N/A");
+}
+
+/* Authenticated 'status' report: identity, connections, storage breakdown,
+ * cluster pulse health, throughput counters and the L2 topology map. The
+ * field set mirrors the Prometheus exporter in metrics.c. */
+static int build_status_report(int sd, char *buf, size_t max_len) {
+    int pos = 0;
+    time_t logical_now = get_cluster_logical_time();
+    time_t wall_now = time(NULL);
+
+    /* One shared scan feeds the report; metrics.c reads the same snapshot */
+    NodeStats ns;
+    node_stats_collect(&ns);
+    log_event("DEBUG", -1, NULL, 0,
+              "[STATUS] records: resident=%ld expired=%ld tombstone=%ld locked=%ld -> live=%ld",
+              ns.resident, ns.expired_active, ns.tombstone_active, ns.locked_cnt, ns.live_alerts);
+
+    char node_ip[INET_ADDRSTRLEN] = "0.0.0.0";
+    int node_port = 0;
+    struct sockaddr_in node_addr;
+    socklen_t addr_len = sizeof(node_addr);
+    if (getsockname(sd, (struct sockaddr *)&node_addr, &addr_len) == 0) {
+        inet_ntop(AF_INET, &node_addr.sin_addr, node_ip, sizeof(node_ip));
+        node_port = ntohs(node_addr.sin_port);
+    }
+    char hostname[128];
+    if (gethostname(hostname, sizeof(hostname) - 1) != 0)
+        snprintf(hostname, sizeof(hostname), "unknown");
+
+    /* Filesystem headroom and log growth: the two ways a healthy node dies */
+    double fs_free_gb = -1, fs_total_gb = -1;
+    struct statvfs vfs;
+    if (statvfs(gorgona_data_dir, &vfs) == 0) {
+        fs_free_gb  = (double)vfs.f_bavail * vfs.f_frsize / (1024.0 * 1024 * 1024);
+        fs_total_gb = (double)vfs.f_blocks * vfs.f_frsize / (1024.0 * 1024 * 1024);
+    }
+    char log_path[512];
+    if (gorgona_log_file[0] != '\0') snprintf(log_path, sizeof(log_path), "%s", gorgona_log_file);
+    else snprintf(log_path, sizeof(log_path), "%s/gorgonad.log", gorgona_data_dir);
+    long long log_bytes = -1;
+    struct stat lst;
+    if (stat(log_path, &lst) == 0) log_bytes = (long long)lst.st_size;
+
+    uint64_t current_max_id = ns.max_alert_id;
+    time_t pulse_ts = current_max_id ? snowflake_to_timestamp(current_max_id) : 0;
+    char pulse_str[32], oldest_str[32], started_str[32], age_str[32], hist_age[32];
+    fmt_utc(pulse_ts, pulse_str, sizeof(pulse_str));
+    fmt_utc(ns.oldest_ts, oldest_str, sizeof(oldest_str));
+    fmt_utc(server_start_time, started_str, sizeof(started_str));
+
+    char pulse_desc[128], hist_desc[96], drift_desc[80];
+    if (current_max_id) {
+        fmt_age(wall_now - pulse_ts, age_str, sizeof(age_str));
+        snprintf(pulse_desc, sizeof(pulse_desc), "%s (%s ago, minted by node %" PRIu64 ")",
+                 pulse_str, age_str, (uint64_t)((current_max_id >> 12) & 0x3FFULL));
+        snprintf(drift_desc, sizeof(drift_desc), "%+ld s (idle fallback beyond %d s)",
+                 (long)(wall_now - logical_now), STALE_THRESHOLD_SEC);
+    } else {
+        snprintf(pulse_desc, sizeof(pulse_desc), "no data yet (cold start)");
+        snprintf(drift_desc, sizeof(drift_desc), "n/a (no pulse to compare with)");
+    }
+    if (ns.oldest_ts) {
+        fmt_age(wall_now - ns.oldest_ts, hist_age, sizeof(hist_age));
+        snprintf(hist_desc, sizeof(hist_desc), "%s (%s old)", oldest_str, hist_age);
+    } else {
+        snprintf(hist_desc, sizeof(hist_desc), "nothing retained");
+    }
+
+    double uptime_sec = difftime(wall_now, server_start_time);
+    int ud = (int)(uptime_sec / 86400), uh = (int)(uptime_sec / 3600) % 24, um = (int)(uptime_sec / 60) % 60;
+
+    /* Health roll-up: the few things an operator should read first */
+    int waste_trigger = (max_alerts * vacuum_threshold) / 100;
+    char warn[512];
+    int warn_len = 0;
+    warn[0] = '\0';
+    if (ns.auth_peers == 0 && g_mesh.remote_peer_count > 0)
+        warn_len += snprintf(warn + warn_len, sizeof(warn) - warn_len,
+                             "  ! no authenticated peers (%d configured)\n", g_mesh.remote_peer_count);
+    if (pulse_ts && wall_now - pulse_ts > STALE_THRESHOLD_SEC)
+        warn_len += snprintf(warn + warn_len, sizeof(warn) - warn_len,
+                             "  ! cluster pulse idle for %lds, expiry timers run on the local clock\n",
+                             (long)(wall_now - pulse_ts));
+    if (ns.dirty_keys > 0)
+        warn_len += snprintf(warn + warn_len, sizeof(warn) - warn_len,
+                             "  ! %ld keys with stale chain hashes awaiting re-anchor\n", ns.dirty_keys);
+    if (waste_trigger > 0 && ns.worst_key_waste >= waste_trigger)
+        warn_len += snprintf(warn + warn_len, sizeof(warn) - warn_len,
+                             "  ! vacuum pending: worst key waste %ld >= trigger %d\n",
+                             ns.worst_key_waste, waste_trigger);
+    if (fs_free_gb >= 0 && fs_free_gb < 0.5)
+        warn_len += snprintf(warn + warn_len, sizeof(warn) - warn_len,
+                             "  ! data_dir free space %.2f GB\n", fs_free_gb);
+    if (ns.pending_auth > 8)
+        warn_len += snprintf(warn + warn_len, sizeof(warn) - warn_len,
+                             "  ! %d connections without PSK auth (scanning or a flood?)\n", ns.pending_auth);
+    if (ns.event_queue > 1000)
+        warn_len += snprintf(warn + warn_len, sizeof(warn) - warn_len,
+                             "  ! event queue backlog %zu msgs\n", ns.event_queue);
+
+    pos += snprintf(buf + pos, max_len - pos,
+        "--- Gorgona Node [%s %d] Detailed Status ---\n"
+        "Version: %s | Host: %s\n"
+        "Uptime: %dd %dh %dm (since %s)\n"
+        "Health: %s\n%s",
+        node_ip, node_port, VERSION ? VERSION : "?", hostname,
+        ud, uh, um, started_str,
+        warn_len > 0 ? "ATTENTION" : "OK", warn);
+
+    pos += snprintf(buf + pos, max_len - pos,
+        "Connections:\n"
+        "  - Clients (authenticated):   %d / %d slots (pool %d)\n"
+        "  - Peers (authenticated):     %d / %d configured\n"
+        "  - Awaiting PSK auth:         %d (this session included)\n",
+        ns.active_clients, max_clients, ns.slot_pool,
+        ns.auth_peers, g_mesh.remote_peer_count, ns.pending_auth);
+    if (pos < 0 || pos > (int)max_len - 512) return pos < 0 ? 0 : (int)max_len - 1;
+
+    char vacuum_age[32];
+    if (ns.last_vacuum) fmt_age(wall_now - ns.last_vacuum, vacuum_age, sizeof(vacuum_age));
+    else snprintf(vacuum_age, sizeof(vacuum_age), "never");
+    double waste_pct = ns.resident > 0
+                     ? 100.0 * ns.total_waste / (double)(ns.resident + ns.total_waste) : 0.0;
+    pos += snprintf(buf + pos, max_len - pos,
+        "Storage Metrics:\n"
+        "  - Mode: %s @ %s | free %.1f GB of %.1f GB\n"
+        "  - Recipients (Keys): %d | window cap/key: %d | keys at cap: %ld\n"
+        "  - Records held: %ld = live %ld (locked %ld) + expired %ld + tombstones %ld\n"
+        "  - Busiest key: %d / %d records | %ld keys with stale chain hashes\n"
+        "  - DB footprint: %.2f MB | waste total %ld recs (%.1f%%), worst key %ld / trigger %d\n"
+        "  - Vacuum check every %d sec, last rewrite %s\n",
+        use_disk_db ? "Persistent (Disk)" : "Ephemeral (Memory)",
+        gorgona_data_dir, fs_free_gb, fs_total_gb,
+        storage_total_recipients(), max_alerts, ns.keys_at_cap,
+        ns.resident, ns.live_alerts, ns.locked_cnt, ns.expired_active, ns.tombstone_active,
+        ns.max_per_key, max_alerts, ns.dirty_keys,
+        (double)ns.total_bytes / (1024 * 1024), ns.total_waste, waste_pct,
+        ns.worst_key_waste, waste_trigger,
+        vacuum_check_interval, vacuum_age);
+    if (pos < 0 || pos > (int)max_len - 512) return pos < 0 ? 0 : (int)max_len - 1;
+
+    pos += snprintf(buf + pos, max_len - pos,
+        "Cluster Pulse:\n"
+        "  - MaxID %" PRIu64 ": %s\n"
+        "  - Wall clock minus pulse: %s\n"
+        "  - History starts from: %s\n",
+        current_max_id, pulse_desc, drift_desc, hist_desc);
+
+    double cmd_avg = m_cmd_count       ? (double)m_cmd_us_total       / m_cmd_count * 0.001 : 0.0;
+    double add_avg = m_add_alert_count ? (double)m_add_alert_us_total / m_add_alert_count * 0.001 : 0.0;
+    pos += snprintf(buf + pos, max_len - pos,
+        "Traffic since start:\n"
+        "  - Alerts: ingested %" PRIu64 " | duplicates %" PRIu64 " | rejected %" PRIu64 "\n"
+        "  - Latency: cmd avg %.2f ms max %.1f ms | add_alert avg %.2f ms max %.1f ms\n"
+        "  - Maintenance max %.1f ms | vacuum max %.1f ms | peer connect max %.1f ms\n"
+        "  - Queues: event %zu msgs | out %" PRIu64 " msgs / %.1f KB\n",
+        m_alerts_ingested, m_alerts_duplicate, m_alerts_rejected,
+        cmd_avg, m_cmd_us_max * 0.001,
+        add_avg, m_add_alert_us_max * 0.001,
+        m_maint_us_max * 0.001, m_vacuum_us_max * 0.001, m_connect_peers_us_max * 0.001,
+        ns.event_queue, ns.oq_msgs, (double)ns.oq_bytes / 1024.0);
+    if (pos < 0 || pos > (int)max_len - 512) return pos < 0 ? 0 : (int)max_len - 1;
+
+    int audit_sec = chain_audit_interval > 0 ? chain_audit_interval
+                                             : (sync_interval * 2 < 10 ? 10 : sync_interval * 2);
+    pos += snprintf(buf + pos, max_len - pos,
+        "Operational Configuration:\n"
+        "  - Max Alerts per Key: %d\n"
+        "  - Max Alert TTL: %d seconds (%.1f days)\n"
+        "  - Max Message Size: %zu MB\n"
+        "  - Logging Level: %s | Log file: %s (%.1f MB of %zu MB)\n"
+        "  - Sync interval: %d sec | Chain audit: every %d sec%s\n",
+        max_alerts, max_alert_ttl, (double)max_alert_ttl / 86400.0,
+        (size_t)(max_message_size / (1024 * 1024)), log_level,
+        log_path, log_bytes >= 0 ? (double)log_bytes / (1024 * 1024) : -1.0,
+        max_log_size / (1024 * 1024),
+        sync_interval, audit_sec, chain_audit_interval > 0 ? "" : " (auto)");
+
+    /* L2 topology: summary first, then one line per known node */
+    mesh_recalculate_scores();
+    int *sorted_idx = mesh_get_sorted_indices();
+    int up = 0, wait = 0, dead = 0, seeds = 0, caches = 0, pexes = 0;
+    for (int n = 0; n < cluster_node_count; n++) {
+        MeshNode *peer = &cluster_nodes[n];
+        if (peer->status == PEER_STATUS_AUTHENTICATED) up++;
+        else if (peer->is_seed) wait++;
+        else dead++;
+        if (peer->is_seed) seeds++; else if (peer->is_cached) caches++; else pexes++;
+    }
+    pos += snprintf(buf + pos, max_len - pos,
+        "--- L2 Cluster Topology (known %d | up %d, wait %d, dead %d | seeds %d, cache %d, pex %d) ---\n",
+        cluster_node_count, up, wait, dead, seeds, caches, pexes);
+
+    if (sorted_idx) {
+        for (int k = 0; k < cluster_node_count && pos < (int)max_len - 256; k++) {
+            int n = sorted_idx[k];
+            MeshNode *node = &cluster_nodes[n];
+            char display_addr[1024];
+            if (node->resolved_ip[0] != '\0' && strcmp(node->addr, node->resolved_ip) != 0) {
+                snprintf(display_addr, sizeof(display_addr), "%.500s (%.500s)", node->addr, node->resolved_ip);
+            } else {
+                snprintf(display_addr, sizeof(display_addr), "%.1023s", node->addr);
+            }
+            char target[1100];
+            snprintf(target, sizeof(target), "%s:%d", display_addr, node->port);
+
+            const char *state_str;
+            if (node->status == PEER_STATUS_AUTHENTICATED)      state_str = "UP";
+            else if (node->status == PEER_STATUS_HANDSHAKE)     state_str = "HSK";
+            else if (node->status == PEER_STATUS_BANNED)        state_str = "BAN";
+            else if (node->is_seed)                             state_str = "WAIT";
+            else                                                state_str = "DEAD";
+
+            char age_buf[32];
+            if (node->last_seen) fmt_age(wall_now - node->last_seen, age_buf, sizeof(age_buf));
+            else snprintf(age_buf, sizeof(age_buf), "never");
+
+            /* Replication view of the peer: how far behind our MaxID it is and
+             * whether a chain sync is in flight right now. */
+            char extra[128] = "";
+            if (node->penalty_until > wall_now) {
+                snprintf(extra, sizeof(extra), " | bath %lds", (long)(node->penalty_until - wall_now));
+            } else if (node->status == PEER_STATUS_AUTHENTICATED) {
+                uint64_t theirs = ns.peer_max_id[n];
+                char lag[32] = "maxid unknown";
+                if (theirs && theirs >= current_max_id) snprintf(lag, sizeof(lag), "in sync");
+                else if (theirs) {
+                    /* Snowflake deltas are time, not record counts */
+                    fmt_age(snowflake_to_timestamp(current_max_id) -
+                            snowflake_to_timestamp(theirs), lag, sizeof(lag));
+                    snprintf(lag + strlen(lag), sizeof(lag) - strlen(lag), " behind");
+                }
+                int elen = snprintf(extra, sizeof(extra), " | %s", lag);
+                if (ns.sync_state[n] == 2) snprintf(extra + elen, sizeof(extra) - elen, " | sync active");
+                else if (ns.sync_state[n] == 3) snprintf(extra + elen, sizeof(extra) - elen, " | sync queued");
+            }
+
+            pos += snprintf(buf + pos, max_len - pos,
+                "  %-4s %-5s %-46s score %5.2f | rtt %6.1f ms | spd %7.1f KB/s | seen %-6s%s\n",
+                state_str,
+                node->is_seed ? "SEED" : (node->is_cached ? "CACHE" : "PEX"),
+                target, node->metrics.gorgona_score,
+                node->metrics.last_rtt, node->metrics.rolling_avg_speed / 1024.0,
+                age_buf, extra);
+        }
+        free(sorted_idx);
+    }
+    pos += snprintf(buf + pos, max_len - pos, "-----------------------------------------------------\n");
+    if (pos < 0) return 0;
+    if (pos > (int)max_len - 1) pos = (int)max_len - 1;
+    return pos;
+}
+
 static void handle_text_line(int i, Subscriber *sub, int sd) {
                                 sub->in_buffer[sub->in_pos] = '\0';
                                 trim_string(sub->in_buffer);
@@ -595,230 +871,12 @@ static void handle_text_line(int i, Subscriber *sub, int sd) {
                                             log_event("WARN", sd, sub->ip_address, sub->port, "Unauthorized status request");
                                             enqueue_text_only(i, "Error: Unauthorized\n", 19);
                                         } else {
-                                            /* 1. Предварительная очистка базы по логическому времени Pulse */
+                                            /* Maintenance first: the report must show the numbers
+                                             * after cleanup, not the stale ones before it. */
                                             run_global_maintenance();
 
-                                            char status_msg[4096];
-                                            int pos = 0; 
-//                                          time_t now = time(NULL);
-                                            time_t logical_now = get_cluster_logical_time();
-
-                                            /* Получаем IP и порт сервера */
-                                            struct sockaddr_in node_addr;
-                                            socklen_t node_addr_len = sizeof(node_addr);
-                                            char node_ip[INET_ADDRSTRLEN] = "0.0.0.0";
-                                            int node_port = 0;
-                                            if (getsockname(sd, (struct sockaddr *)&node_addr, &node_addr_len) == 0) {
-                                                inet_ntop(AF_INET, &node_addr.sin_addr, node_ip, sizeof(node_ip));
-                                                node_port = ntohs(node_addr.sin_port);
-                                            }
-
-                                            /* 2. Метрики соединений */
-                                            int active_clients = 0;
-                                            int authenticated_peers = 0;
-                                            for (int j = 0; j < max_clients; j++) {
-                                                if (g_conn.client_sockets[j] > 0) {
-                                                    if (g_conn.subscribers[j].auth_state == AUTH_OK) {
-                                                        if (g_conn.subscribers[j].type == SUB_TYPE_PEER) authenticated_peers++;
-                                                        else active_clients++;
-                                                    }
-                                                }
-                                            }
-
-                                            /* 3. Расчет метрик хранилища по живой памяти */
-                                            int live_alerts = 0;
-                                            int total_waste = 0;
-                                            size_t total_bytes = 0;
-                                            time_t oldest_ts = 0;
-                                            /* Debug counters */
-                                            int dbg_active = 0;
-                                            int dbg_expired_active = 0;
-                                            int dbg_tombstone_active = 0;
-                                            int dbg_locked = 0;          /* unlock_at > now */
-                                            int dbg_normal_live = 0;
-                                            for (int sh = 0; sh < g_num_shards; sh++)
-                                            for (int r = 0; r < g_shards[sh].storage.recipient_count; r++) {
-                                                StorageCtx *st = &g_shards[sh].storage;
-                                                Recipient *rec = &st->recipients[r];
-                                                total_waste += rec->waste_count;
-                                                total_bytes += rec->used_size;
-                                                for (int a = 0; a < rec->count; a++) {
-                                                    Alert *al = &rec->alerts[a];
-                                                    if (!al->active)
-                                                        continue;
-                                                    dbg_active++;
-                                                    /* Просроченные, но ещё active */
-                                                    if (al->expire_at != 0 && al->expire_at <= logical_now) {
-                                                        dbg_expired_active++;
-                                                        continue;
-                                                    }
-                                                    /* Tombstone detection (plaintext после decode в storage_add_alert) */
-                                                    bool is_tomb = false;
-                                                    if (al->text && al->text_len >= 10) {
-                                                        if (strncmp((char*)al->text, "TOMBSTONE|", 10) == 0)
-                                                            is_tomb = true;
-                                                        /* на всякий случай — если вдруг лежит base64 */
-                                                        else if (al->text_len >= 14 && memcmp(al->text, "VE9NQlNUT05FfA", 14) == 0)
-                                                            is_tomb = true;
-                                                    }
-                                                    if (is_tomb) {
-                                                        dbg_tombstone_active++;
-                                                        continue;
-                                                    }
-                                                    /* Locked (ещё не unlock) */
-                                                    if (al->unlock_at > logical_now) {
-                                                        dbg_locked++;
-                                                        /* по желанию можно не считать их в live, как в режиме LIVE клиента */
-                                                        /* continue; не считаем в live_alerts */
-                                                    }
-                                                    live_alerts++;
-                                                    dbg_normal_live++;
-                                                    if (oldest_ts == 0 || al->create_at < oldest_ts)
-                                                        oldest_ts = al->create_at;
-                                                }
-                                            }
-                                            /* Один раз за status — пишем разбивку */
-                                            log_event("DEBUG", -1, NULL, 0,
-                                                      "[STATUS] live_alerts breakdown: total_active=%d, expired_active=%d, "
-                                                      "tombstone_active=%d, locked=%d, normal_live=%d → reported_live=%d",
-                                                      dbg_active, dbg_expired_active, dbg_tombstone_active,
-                                                      dbg_locked, dbg_normal_live, live_alerts);
-                                            /* Per-recipient breakdown (только если log_level debug) */
-                                            if (log_level[0] == 'd' || log_level[0] == 'D') {
-                                                for (int sh = 0; sh < g_num_shards; sh++) {
-                                                shard_lock(sh);
-                                                for (int r = 0; r < g_shards[sh].storage.recipient_count; r++) {
-                                                    StorageCtx *st = &g_shards[sh].storage;
-                                                    Recipient *rec = &st->recipients[r];
-                                                    int rec_live = 0;
-                                                    int rec_tomb = 0;
-                                                    int rec_active = 0;
-
-                                                    for (int a = 0; a < rec->count; a++) {
-                                                        Alert *al = &rec->alerts[a];
-                                                        if (!al->active) continue;
-                                                        rec_active++;
-
-                                                        bool is_tomb = (al->text && al->text_len >= 10 &&
-                                                                        strncmp((char*)al->text, "TOMBSTONE|", 10) == 0);
-                                                        if (is_tomb) {
-                                                            rec_tomb++;
-                                                            continue;
-                                                        }
-                                                        if (al->expire_at != 0 && al->expire_at <= logical_now)
-                                                            continue;
-
-                                                        rec_live++;
-                                                    }
-
-                                                    char *h_b64 = base64_encode(rec->hash, PUBKEY_HASH_LEN);
-                                                    log_event("DEBUG", -1, NULL, 0,
-                                                              "[STATUS] rec[%d] %s: count=%d active=%d tomb=%d live=%d last_id=%" PRIu64,
-                                                              r, h_b64 ? h_b64 : "?", rec->count, rec_active, rec_tomb, rec_live,
-                                                              rec->count > 0 ? rec->alerts[rec->count-1].id : 0);
-                                                    if (h_b64) free(h_b64);
-                                                }
-                                                shard_unlock(sh);
-                                              }
-}
-
-                                            /* 4. Formatting of Time Stamps (Cluster Pulse Time) */
-                                            uint64_t current_max_id = get_max_alert_id();
-                                            char pulse_time_str[32] = "N/A";
-                                            char oldest_time_str[32] = "N/A";
-                                            struct tm tm_res;
-
-                                            if (current_max_id > 0) {
-                                                time_t pulse_t = snowflake_to_timestamp(current_max_id);
-                                                if (gmtime_r(&pulse_t, &tm_res)) strftime(pulse_time_str, 32, "%Y-%m-%d %H:%M:%S", &tm_res);
-                                            }
-                                            if (oldest_ts > 0) {
-                                                if (gmtime_r(&oldest_ts, &tm_res)) strftime(oldest_time_str, 32, "%Y-%m-%d %H:%M:%S", &tm_res);
-                                            }
-
-                                            double uptime_sec = difftime(logical_now, server_start_time);
-                                            int ud = (int)(uptime_sec/86400), uh = (int)(uptime_sec/3600)%24, um = (int)(uptime_sec/60)%60;
-
-                                            /* 5. Финальная сборка в вашем оригинальном формате */
-                                            pos += snprintf(status_msg + pos, sizeof(status_msg) - pos,
-                                                "--- Gorgona Node [%s %d] Detailed Status ---\n" 
-                                                "Version: %s\n"
-                                                "Uptime: %dd %dh %dm\n"
-                                                "Connections:\n"
-                                                "  - Active Clients: %d / %d\n"
-                                                "  - Authenticated Peers: %d / %d (connected)\n"
-                                                "Storage Metrics:\n"
-                                                "  - DB Storage Mode: %s\n"
-                                                "  - Unique Recipients (Keys): %d\n"
-                                                "  - Active Alerts (Live): %d\n"
-                                                "  - Cluster Pulse (MaxID): %" PRIu64 "\n"
-                                                "  - Database Size: %.2f MB\n"
-                                                "  - Disk Waste (Awaiting Vacuum): %d\n"
-                                                "  - Vacuum Threshold: %d%%\n"
-                                                "  - Vacuum Check Interval: %d sec\n"
-                                                "  - History Starts From:  [%s UTC]\n"
-                                                "  - Last Data Ingest:     [%s UTC]\n"
-                                                "Operational Configuration:\n"
-                                                "  - Max Alerts per Key: %d\n"
-                                                "  - Max Alert TTL: %d seconds (%.1f days)\n"
-                                                "  - Max Message Size: %zu MB\n"
-                                                "  - Logging Level: %s\n",
-                                                node_ip, node_port, VERSION, ud, uh, um,
-                                                active_clients, max_clients,
-                                                authenticated_peers, g_mesh.remote_peer_count,
-                                                use_disk_db ? "Persistent (Disk)" : "Ephemeral (Memory)",
-                                                storage_total_recipients(), live_alerts, current_max_id,
-                                                (double)total_bytes / (1024 * 1024), total_waste, vacuum_threshold, vacuum_check_interval,
-                                                oldest_time_str, pulse_time_str,
-                                                max_alerts, max_alert_ttl, (double)max_alert_ttl / 86400.0,
-                                                (size_t)(max_message_size / (1024 * 1024)), log_level
-                                            );
-
-                                            /* 6. Секция L2 Топологии */
-                                            mesh_recalculate_scores();
-                                            int *sorted_idx = mesh_get_sorted_indices();
-                                            pos += snprintf(status_msg + pos, sizeof(status_msg) - pos, 
-                                                            "--- L2 Cluster Topology (Known nodes: %d) ---\n", cluster_node_count);
-
-                                            if (sorted_idx) {
-                                                for (int k = 0; k < cluster_node_count && pos < (int)sizeof(status_msg) - 256; k++) {
-                                                    int n = sorted_idx[k];
-                                                    MeshNode *node = &cluster_nodes[n];
-                                                    char display_addr[1024];
-                                                    if (node->resolved_ip[0] != '\0' && strcmp(node->addr, node->resolved_ip) != 0) {
-                                                        snprintf(display_addr, sizeof(display_addr), "%.500s (%.500s)", node->addr, node->resolved_ip); 
-                                                    } else {
-                                                        snprintf(display_addr, sizeof(display_addr), "%.1023s", node->addr); 
-                                                    }
-                                                    const char *state_str;
-                                                    if (node->status == PEER_STATUS_AUTHENTICATED) {
-                                                        state_str = "UP";
-                                                    } else if (node->is_seed) {
-                                                        state_str = "WAIT";          /* offline seed — не DEAD */
-                                                    } else {
-                                                        state_str = "DEAD";
-                                                    }
-
-                                                    /* Age of the last direct contact: "WAIT 3d"
-                                                     * is honest where bare WAIT hid month-old corpses */
-                                                    char age_str[32];
-                                                    long age_sec = (long)(time(NULL) - node->last_seen);
-                                                    if (node->last_seen == 0) snprintf(age_str, sizeof(age_str), "never");
-                                                    else if (age_sec < 3600)  snprintf(age_str, sizeof(age_str), "%ldm", age_sec / 60);
-                                                    else if (age_sec < 86400) snprintf(age_str, sizeof(age_str), "%ldh", age_sec / 3600);
-                                                    else snprintf(age_str, sizeof(age_str), "%ldd", age_sec / 86400);
-
-                                                    pos += snprintf(status_msg + pos, sizeof(status_msg) - pos,
-                                                        "  [%-40s:%-5d] Score: %.2f | RTT: %6.1f ms | Spd: %6.1f KB/s | %s [%s %s]\n",
-                                                        display_addr, node->port, node->metrics.gorgona_score,
-                                                        node->metrics.last_rtt, node->metrics.rolling_avg_speed / 1024.0,
-                                                        node->is_seed ? "SEED" : (node->is_cached ? "CACHE" : "PEX "),
-                                                        state_str, age_str);
-                                                }
-                                                free(sorted_idx);
-                                            }
-                                            pos += snprintf(status_msg + pos, sizeof(status_msg) - pos, 
-                                                            "-----------------------------------------------------\n");
+                                            char status_msg[8192];
+                                            int pos = build_status_report(sd, status_msg, sizeof(status_msg));
                                             enqueue_text_only(i, status_msg, pos);
                                         }
                                         sub->close_after_send = true;
@@ -1553,7 +1611,7 @@ void run_server(int server_fd) {
                         g_conn.subscribers[i].mode = 0;
                         g_conn.subscribers[i].type = SUB_TYPE_CLIENT;
                         g_conn.subscribers[i].auth_state = AUTH_NONE;
-                        g_conn.subscribers[i].last_repl_id = 0;
+                        g_conn.subscribers[i].peer_max_id = 0;
                         g_conn.subscribers[i].chain_sync_active = false;
                         g_conn.subscribers[i].chain_sync_started_at = 0;
                         g_conn.subscribers[i].chain_sync_pending = false;

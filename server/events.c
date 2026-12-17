@@ -56,6 +56,14 @@ int evq_set_shards(int n) {
 
 int evq_shard_count(void) { return qnum; }
 
+/* Child side of the metrics fork: drop locks inherited from dead threads. */
+void evq_reinit_locks(void) {
+    for (int i = 0; i < qnum; i++) {
+        pthread_mutex_init(&queues[i].lock, NULL);
+        pthread_cond_init(&queues[i].not_empty, NULL);
+    }
+}
+
 int evq_push_at(int qidx, EvKind kind, int slot, int fd, unsigned char *data, size_t len) {
     if (qidx < 0 || qidx >= qnum) qidx = 0;
     Queue *q = &queues[qidx];

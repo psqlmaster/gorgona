@@ -7,10 +7,8 @@
 #include "common.h"
 #include "admin_mesh.h"
 #include "gorgona_utils.h"
-#include "alert_chaining.h"
 #include "snowflake.h"
 #include "metrics.h"
-#include "events.h"
 #include <openssl/ssl.h>
 #include <openssl/err.h>
 #include <stdio.h>
@@ -78,8 +76,12 @@ void metrics_init_ssl() {
  */
 static int build_prometheus_payload(char *buf, size_t max_len) {
     int pos = 0;
-    uint64_t my_max_id = get_max_alert_id();
     time_t now = time(NULL);
+
+    /* Single source of truth: the same snapshot the 'status' command prints */
+    NodeStats ns;
+    node_stats_collect(&ns);
+    uint64_t my_max_id = ns.max_alert_id;
 
     /* 1. NODE IDENTIFICATION & UPTIME */
     pos += snprintf(buf + pos, max_len - pos,
@@ -89,51 +91,36 @@ static int build_prometheus_payload(char *buf, size_t max_len) {
         VERSION ? VERSION : "3.0.1", difftime(now, server_start_time));
 
     /* 2. CONNECTION METRICS */
-    int active_clients = 0;
-    int authenticated_peers = 0;
-    for (int j = 0; j < max_clients; j++) {
-        if (g_conn.client_sockets[j] > 0) {
-            if (g_conn.subscribers[j].type == SUB_TYPE_PEER && g_conn.subscribers[j].auth_state == AUTH_OK) authenticated_peers++;
-            else if (g_conn.subscribers[j].type == SUB_TYPE_CLIENT) active_clients++;
-        }
-    }
     pos += snprintf(buf + pos, max_len - pos,
         "gorgona_clients_active %d\n"
         "gorgona_clients_max %d\n"
-        "gorgona_peers_authenticated %d\n", 
-        active_clients, max_clients, authenticated_peers);
+        "gorgona_clients_pending_auth %d\n"
+        "gorgona_peers_authenticated %d\n",
+        ns.active_clients, max_clients, ns.pending_auth, ns.auth_peers);
 
     /* 3. STORAGE METRICS */
-    int active_alerts = 0;
-    int total_waste = 0;
-    size_t db_bytes = 0;
-    time_t oldest_ts = 0;
-
-    for (int sh = 0; sh < g_num_shards; sh++) {
-      shard_lock(sh);
-      StorageCtx *st = &g_shards[sh].storage;
-      for (int r = 0; r < st->recipient_count; r++) {
-        db_bytes += st->recipients[r].used_size;
-        total_waste += st->recipients[r].waste_count;
-        for (int a = 0; a < st->recipients[r].count; a++) {
-            if (st->recipients[r].alerts[a].active) {
-                active_alerts++;
-                if (oldest_ts == 0 || st->recipients[r].alerts[a].create_at < oldest_ts)
-                    oldest_ts = st->recipients[r].alerts[a].create_at;
-            }
-        }
-      }
-      shard_unlock(sh);
-    }
-
     pos += snprintf(buf + pos, max_len - pos,
         "gorgona_storage_persistent_bool %d\n"
         "gorgona_recipients_keys_total %d\n"
-        "gorgona_alerts_active_total %d\n"
+        "gorgona_alerts_active_total %ld\n"
+        "gorgona_alerts_live_total %ld\n"
+        "gorgona_alerts_expired_total %ld\n"
+        "gorgona_alerts_tombstone_total %ld\n"
+        "gorgona_alerts_locked_total %ld\n"
+        "gorgona_keys_at_window_cap %ld\n"
+        "gorgona_keys_chain_dirty %ld\n"
         "gorgona_db_size_bytes %zu\n"
-        "gorgona_db_waste_records %d\n"
-        "gorgona_vacuum_threshold_percent %d\n",
-        use_disk_db, storage_total_recipients(), active_alerts, db_bytes, total_waste, vacuum_threshold);
+        "gorgona_db_waste_records %ld\n"
+        "gorgona_db_waste_worst_key_records %ld\n"
+        "gorgona_vacuum_threshold_percent %d\n"
+        "gorgona_vacuum_waste_trigger_records %d\n"
+        "gorgona_last_vacuum_timestamp %ld\n",
+        use_disk_db, storage_total_recipients(), ns.resident,
+        ns.live_alerts, ns.expired_active, ns.tombstone_active, ns.locked_cnt,
+        ns.keys_at_cap, ns.dirty_keys,
+        ns.total_bytes, ns.total_waste, ns.worst_key_waste,
+        vacuum_threshold, (max_alerts * vacuum_threshold) / 100,
+        (long)ns.last_vacuum);
 
     /* 4. CLUSTER PULSE (Timestamps as Unix Epoch) */
     time_t last_ingest_ts = snowflake_to_timestamp(my_max_id);
@@ -141,7 +128,7 @@ static int build_prometheus_payload(char *buf, size_t max_len) {
         "gorgona_max_id_pulse %" PRIu64 "\n"
         "gorgona_history_start_timestamp %ld\n"
         "gorgona_last_ingest_timestamp %ld\n", 
-        my_max_id, (long)oldest_ts, (long)last_ingest_ts);
+        my_max_id, (long)ns.oldest_ts, (long)last_ingest_ts);
 
     /* 5. L2 CLUSTER TOPOLOGY (Dynamic Labels) */
     int *sorted_idx = mesh_get_sorted_indices();
@@ -156,11 +143,13 @@ static int build_prometheus_payload(char *buf, size_t max_len) {
                 "gorgona_peer_status{target=\"%s\",origin=\"%s\"} %s\n"
                 "gorgona_peer_rtt_milliseconds{target=\"%s\"} %.2f\n"
                 "gorgona_peer_score{target=\"%s\"} %.2f\n"
-                "gorgona_peer_speed_bytes_per_sec{target=\"%s\"} %.0f\n",
+                "gorgona_peer_speed_bytes_per_sec{target=\"%s\"} %.0f\n"
+                "gorgona_peer_max_id{target=\"%s\"} %" PRIu64 "\n",
                 n->addr, origin, state,
                 n->addr, n->metrics.last_rtt,
                 n->addr, n->metrics.gorgona_score,
-                n->addr, n->metrics.rolling_avg_speed);
+                n->addr, n->metrics.rolling_avg_speed,
+                n->addr, ns.peer_max_id[i]);
             
             if (pos > (int)max_len - 512) break;
         }
@@ -168,13 +157,6 @@ static int build_prometheus_payload(char *buf, size_t max_len) {
     }
 
     /* Performance counters: handler latencies, ingest results, queue depth */
-    uint64_t oq_msgs = 0, oq_bytes = 0;
-    for (int j = 0; j < max_clients; j++) {
-        for (OutBuffer *b = g_conn.subscribers[j].out_head; b; b = b->next) {
-            oq_msgs++;
-            oq_bytes += b->len;
-        }
-    }
     pos += snprintf(buf + pos, max_len - pos,
         "gorgona_cmd_count %" PRIu64 "\n"
         "gorgona_cmd_microseconds_sum %" PRIu64 "\n"
@@ -200,7 +182,7 @@ static int build_prometheus_payload(char *buf, size_t max_len) {
         m_vacuum_us_total, m_vacuum_us_max,
         m_connect_peers_us_total, m_connect_peers_us_max,
         m_alerts_ingested, m_alerts_duplicate, m_alerts_rejected,
-        oq_msgs, oq_bytes, evq_depth());
+        ns.oq_msgs, ns.oq_bytes, ns.event_queue);
     return pos;
 }
 
