@@ -586,11 +586,7 @@ echo "help" | nc localhost 7777
 ```
 ```txt
 --- Gorgona Node Help ---
-Commands available:
-  help           - Show this list
-  info           - Show node uptime
-  status <psk>   - Show detailed node metrics (requires authentication)
--------------------------
+Commands: help, info, status <psk>
 ```
 - Get cluster status
 ```bash
@@ -599,30 +595,45 @@ cmd="status BQQCyN8zo4La2lRSIQ2jLp5imEa0JzdXp2PKogP3"; echo "$cmd" | nc 46.138.2
 **Output:**
 ```ini
 --- Gorgona Node [46.138.247.148 7777] Detailed Status ---
-Version: 3.5.11
-Uptime: 0d 0h 1m
+Version: 3.5.16 | Host: gorgona-1
+Uptime: 12d 4h 09m (since 2026-04-05 09:12:44 UTC)
+Health: OK
 Connections:
-  - Active Clients: 3 / 1024
-  - Authenticated Peers: 6 / 1 (connected)
+  - Clients (authenticated):   3 / 1024 slots (pool 1024)
+  - Peers (authenticated):     1 / 1 configured
+  - Awaiting PSK auth:         0 (this session included)
 Storage Metrics:
-  - DB Storage Mode: Persistent (Disk)
-  - Unique Recipients (Keys): 4
-  - Active Alerts (Live): 3202
-  - Cluster Pulse (MaxID): 167001095340032
-  - Database Size: 2.45 MB
-  - Disk Waste (Awaiting Vacuum): 1
-  - Vacuum Check Interval: 300 sec
-  - Vacuum Threshold: 50%
-  - History Starts From:  [2026-04-05 12:51:59 UTC]
-  - Last Data Ingest:     [2026-04-17 21:29:11 UTC]
+  - Mode: Persistent (Disk) @ /var/lib/gorgona | free 21.3 GB of 46.6 GB
+  - Recipients (Keys): 4 | window cap/key: 1000 | keys at cap: 1
+  - Records held: 3202 = live 3180 (locked 12) + expired 9 + tombstones 13
+  - Busiest key: 1000 / 1000 records | 0 keys with stale chain hashes
+  - DB footprint: 2.45 MB | waste total 41 recs (1.3%), worst key 41 / trigger 500
+  - Vacuum check every 300 sec, last rewrite 4h
+Cluster Pulse:
+  - MaxID 167001095340032: 2026-04-17 21:29:11 UTC (8s ago, minted by node 641)
+  - Wall clock minus pulse: +8 s (idle fallback beyond 120 s)
+  - History starts from: 2026-04-05 12:51:59 UTC (12d old)
+Traffic since start:
+  - Alerts: ingested 18842 | duplicates 310 | rejected 4
+  - Latency: cmd avg 0.11 ms max 42.7 ms | add_alert avg 0.09 ms max 18.4 ms
+  - Maintenance max 6.1 ms | vacuum max 22.9 ms | peer connect max 3.2 ms
+  - Queues: event 0 msgs | out 0 msgs / 0.0 KB
 Operational Configuration:
   - Max Alerts per Key: 1000
+  - Max Alert TTL: 7776000 seconds (90.0 days)
   - Max Message Size: 2 MB
-  - Logging Level: info
---- L2 Cluster Topology (Known nodes: 2) ---
-  [46.138.247.148 :7777 ] Score: 0.32 | RTT:   46.0 ms | Spd:    0.0 KB/s | CACHE [UP]
-  [192.168.1.10   :7777 ] Score: 0.32 | RTT:   45.0 ms | Spd:    0.0 KB/s | PEX  [UP]
+  - Logging Level: info | Log file: /var/log/gorgona/gorgonad.log (3.8 MB of 10 MB)
+  - Sync interval: 300 sec | Chain audit: every 600 sec (auto)
+--- L2 Cluster Topology (known 2 | up 2, wait 0, dead 0 | seeds 1, cache 1, pex 0) ---
+  UP   SEED  46.138.247.148:7777        score  1.19 | rtt    2.0 ms | spd     0.0 KB/s | seen 12s   | in sync
+  UP   CACHE mesh-node-2:7777 (192.168.1.10) score  0.32 | rtt   45.0 ms | spd     0.0 KB/s | seen 3m    | 4s behind | sync active
 ```
+
+`Health:` lists only real problems (no authenticated peers, idle cluster pulse,
+stale chain hashes, vacuum pending, low disk space, unauthenticated flood, queue
+backlog). The `lag` part of a topology line is the difference between our MaxID
+and the highest id that peer reported over L2, expressed as time: snowflake ids
+carry milliseconds, so an id delta is not a record count.
 
 #### Run Server
 
@@ -1041,6 +1052,12 @@ Unlike centralized DMS services, Gorgona is **mathematically honest**. No single
 - **P2P Synchronization**: MaxID tracking across the cluster to ensure data consistency.
 - **Node Health (Gorgona Score)**: Real-time RTT, throughput, and penalty status for all peers.
 - **Resource Usage**: Memory-mapped storage size and disk waste (vacuum status).
+- **Storage breakdown**: `gorgona_alerts_live_total`, `_expired_total`, `_tombstone_total`, `_locked_total`, plus `gorgona_keys_at_window_cap` and `gorgona_keys_chain_dirty`.
+- **Vacuum pressure**: `gorgona_db_waste_worst_key_records` against `gorgona_vacuum_waste_trigger_records` (the trigger is per key, not global), and `gorgona_last_vacuum_timestamp`.
+- **Connections**: `gorgona_clients_pending_auth` counts sockets that have not passed PSK auth.
+- **Peer watermark**: `gorgona_peer_max_id{target=...}` is the highest alert id that peer reported over L2; compare it with `gorgona_max_id_pulse` to see replication lag.
+
+The exporter and the `status <psk>` command read one shared snapshot (`node_stats_collect`), so their numbers always agree.
 
 ##### Secure Access to Metrics
 The metrics endpoint operates over HTTPS. Before starting the server, you must generate the required certificates:

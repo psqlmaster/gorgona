@@ -74,7 +74,7 @@ typedef struct {
     time_t connect_time;
     int type;              /* SUB_TYPE_CLIENT или SUB_TYPE_PEER */
     int auth_state;        /* PSK verification status */
-    uint64_t last_repl_id; /* The last ID that this peer confirmed */
+    uint64_t peer_max_id;  /* Highest alert id this peer reported via MGMT */
     /* Per-peer chain sync state: one sync per socket; AUTH arms a
      * one-shot the maintenance loop drains. */
     bool chain_sync_active;
@@ -152,6 +152,8 @@ static inline void shard_unlock(int s) { pthread_mutex_unlock(&g_shard_locks[s])
 /* conn/mesh lock (recursive), exported from server_handler for self-locking
  * primitives and short critical sections in handlers. */
 void srv_enter(void);
+/* Re-arm the conn lock in a forked child (see server_install_postfork_reset). */
+void srv_lock_reinit(void);
 void srv_leave(void);
 
 /* Queue routing: recipient-hash shard for storage commands, -1 for conn/mesh
@@ -170,6 +172,36 @@ void request_close(int i);
 /* Max alert id across all shards (atomic CAS-max when shards go parallel). */
 int storage_total_recipients(void);   /* sum across shards */
 uint64_t storage_get_max_alert_id(void);
+
+/* One pass over storage and connections, shared by the 'status' report and
+ * the Prometheus exporter so both show the same numbers. Never call it with
+ * a shard or conn lock held: it takes them itself (order SHARD -> SRV). */
+typedef struct {
+    int active_clients, auth_peers, pending_auth, slot_pool;
+    long resident;            /* active records held in memory */
+    long live_alerts;         /* not expired, not a tombstone */
+    long expired_active;      /* past expire_at, purge pending */
+    long tombstone_active;    /* revocation markers still held */
+    long locked_cnt;          /* live but unlock_at is in the future */
+    long total_waste;         /* dead records awaiting vacuum, all keys */
+    long worst_key_waste;     /* same for the single worst key (vacuum trigger unit) */
+    long keys_at_cap;
+    long dirty_keys;          /* chain hashes stale after a removal */
+    size_t total_bytes;
+    time_t oldest_ts, last_vacuum;
+    int max_per_key;
+    uint64_t max_alert_id;
+    uint64_t oq_msgs, oq_bytes;
+    size_t event_queue;
+    /* Per cluster node: chain sync phase and the highest id that peer reported */
+    uint8_t sync_state[CLUSTER_MAX_NODES];   /* 0 none, 1 idle, 2 active, 3 queued */
+    uint64_t peer_max_id[CLUSTER_MAX_NODES];
+} NodeStats;
+
+void node_stats_collect(NodeStats *st);
+
+/* Arm the child-side lock reset required by the forked metrics exporter. */
+void server_install_postfork_reset(void);
 void storage_bump_max_alert_id(uint64_t id);
 /* Connection state: sockets and their subscriber records.
  * Heap arrays sized at startup (config max_clients, capped by RLIMIT_NOFILE);
