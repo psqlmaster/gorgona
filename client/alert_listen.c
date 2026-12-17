@@ -126,6 +126,7 @@ char* sanitize_and_concat(const char *script, const char *args) {
 
 /* Checks for private key for pubkey_hash_b64 */
 int has_private_key(const char *pubkey_hash_b64, int verbose) {
+    (void)verbose;   /* resolution is logged the same at any level */
     char priv_file[PATH_MAX];
     if (key_arg_resolve(pubkey_hash_b64, "key", priv_file, sizeof(priv_file)) != 0) {
         log_event("WARN", -1, NULL, 0, "Private key not found: %s", priv_file);
@@ -144,6 +145,7 @@ int has_private_key(const char *pubkey_hash_b64, int verbose) {
 
 /* Collects all private key hashes from the configuration directory */
 int collect_key_hashes(char ***key_hashes, int *key_count, int verbose) {
+    (void)verbose;   /* directory scan is not traced */
     *key_hashes = NULL;
     *key_count = 0;
     DIR *dir = opendir(gorgona_conf_dir);

@@ -281,6 +281,7 @@ int encrypt_message_bin_pkey(const uint8_t *data, size_t data_len,
                         unsigned char **tag, size_t *tag_len,
                         EVP_PKEY *pubkey, int verbose)
 {
+    (void)verbose;   /* the binary path has no trace hooks yet */
     if (!data || data_len == 0 || !pubkey) {
         fprintf(stderr, "[encrypt_bin] invalid input (data=%p, len=%zu)\n", (void*)data, data_len);
         return -1;

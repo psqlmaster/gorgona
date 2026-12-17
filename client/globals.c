@@ -29,6 +29,7 @@ static bool should_log_level(const char *level) {
 }
 
 void log_event(const char *level, int fd, const char *ip, int port, const char *fmt, ...) {
+    (void)fd;   /* the client has no socket table to annotate */
     bool log_to_file = should_log_level(level);
     bool log_to_console = (verbose && !daemon_exec_flag);
     /* Если ни в файл, ни в консоль писать не нужно > выходим сразу */
