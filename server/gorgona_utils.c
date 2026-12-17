@@ -15,6 +15,7 @@
 #include "admin_mesh.h"
 #include "common.h"
 #include "commands.h"
+#include "events.h"
 #include "metrics.h"
 #include <stdlib.h>
 #include <string.h>
@@ -28,6 +29,7 @@
 #include <sys/time.h>
 
 FILE *log_file = NULL;
+static pthread_mutex_t g_log_lock = PTHREAD_MUTEX_INITIALIZER;
 ShardCtx g_shards[MAX_SHARDS] = {{{0}}};
 int g_num_shards = 1;
 pthread_mutex_t g_shard_locks[MAX_SHARDS];
@@ -93,6 +95,79 @@ int storage_total_recipients(void) {
     int n = 0;
     for (int s = 0; s < g_num_shards; s++) n += g_shards[s].storage.recipient_count;
     return n;
+}
+
+/* Revocation markers survive in the window until vacuum; both the plaintext
+ * form and the base64 of the same marker occur in old records. */
+static bool alert_is_tombstone(const Alert *al) {
+    if (!al->text) return false;
+    if (al->text_len >= 10 && strncmp((char *)al->text, "TOMBSTONE|", 10) == 0) return true;
+    return al->text_len >= 14 && memcmp(al->text, "VE9NQlNUT05FfA", 14) == 0;
+}
+
+void node_stats_collect(NodeStats *st) {
+    memset(st, 0, sizeof(*st));
+    time_t logical_now = get_cluster_logical_time();
+
+    /* Connection census plus per-node chain sync phase and reported MaxID.
+     * Out queues are appended under the conn lock by the core workers. */
+    srv_enter();
+    st->slot_pool = g_conn.capacity;
+    for (int j = 0; j < max_clients; j++) {
+        if (g_conn.client_sockets[j] <= 0) continue;
+        Subscriber *s = &g_conn.subscribers[j];
+        if (s->auth_state != AUTH_OK)      st->pending_auth++;
+        else if (s->type == SUB_TYPE_PEER) st->auth_peers++;
+        else                               st->active_clients++;
+        for (OutBuffer *b = s->out_head; b; b = b->next) {
+            st->oq_msgs++;
+            st->oq_bytes += b->len;
+        }
+        if (s->type == SUB_TYPE_PEER && s->auth_state == AUTH_OK && s->node_ptr) {
+            int idx = (int)(s->node_ptr - cluster_nodes);
+            if (idx >= 0 && idx < CLUSTER_MAX_NODES) {
+                st->sync_state[idx] = s->chain_sync_active ? 2 : (s->chain_sync_pending ? 3 : 1);
+                st->peer_max_id[idx] = s->peer_max_id;
+            }
+        }
+    }
+    srv_leave();
+
+    /* Storage census from live memory, shard by shard */
+    for (int sh = 0; sh < g_num_shards; sh++) {
+        shard_lock(sh);
+        StorageCtx *ctx = &g_shards[sh].storage;
+        for (int r = 0; r < ctx->recipient_count; r++) {
+            Recipient *rec = &ctx->recipients[r];
+            st->total_waste += rec->waste_count;
+            st->total_bytes += rec->used_size;
+            if (rec->chain_dirty) st->dirty_keys++;
+            if (rec->last_sync_time > st->last_vacuum) st->last_vacuum = rec->last_sync_time;
+            if (rec->waste_count > st->worst_key_waste) st->worst_key_waste = rec->waste_count;
+            for (int a = 0; a < rec->count; a++) {
+                Alert *al = &rec->alerts[a];
+                if (!al->active) continue;
+                st->resident++;
+                if (al->expire_at != 0 && al->expire_at <= logical_now) {
+                    st->expired_active++;
+                    continue;
+                }
+                if (alert_is_tombstone(al)) {
+                    st->tombstone_active++;
+                    continue;
+                }
+                if (al->unlock_at > logical_now) st->locked_cnt++;
+                st->live_alerts++;
+                if (st->oldest_ts == 0 || al->create_at < st->oldest_ts) st->oldest_ts = al->create_at;
+            }
+            if (rec->count > st->max_per_key) st->max_per_key = rec->count;
+            if (rec->count >= max_alerts) st->keys_at_cap++;
+        }
+        shard_unlock(sh);
+    }
+
+    st->max_alert_id = get_max_alert_id();
+    st->event_queue = evq_depth();
 }
 
 uint64_t storage_get_max_alert_id(void) {
@@ -236,8 +311,7 @@ void log_event(const char *level, int fd, const char *ip, int port, const char *
         }
     }
     /* Serialize logging across conn and core threads */
-    static pthread_mutex_t log_lock = PTHREAD_MUTEX_INITIALIZER;
-    pthread_mutex_lock(&log_lock);
+    pthread_mutex_lock(&g_log_lock);
 
     /* Запись в файл */
     if (log_file && write_to_file) {
@@ -260,7 +334,7 @@ void log_event(const char *level, int fd, const char *ip, int port, const char *
         printf("\n");
         fflush(stdout);
     }
-    pthread_mutex_unlock(&log_lock);
+    pthread_mutex_unlock(&g_log_lock);
 } 
 
 /* 
@@ -1288,4 +1362,19 @@ void run_global_maintenance(void) {
         }
     }
     srv_leave();
+}
+
+/* The HTTPS metrics exporter runs in a forked child. Only the forking thread
+ * survives a fork, so every mutex owned by another thread at that instant
+ * would stay locked forever in the child; re-initialize them there before the
+ * payload build touches them. */
+static void postfork_child_reset(void) {
+    for (int i = 0; i < MAX_SHARDS; i++) pthread_mutex_init(&g_shard_locks[i], NULL);
+    pthread_mutex_init(&g_log_lock, NULL);
+    evq_reinit_locks();
+    srv_lock_reinit();
+}
+
+void server_install_postfork_reset(void) {
+    pthread_atfork(NULL, NULL, postfork_child_reset);
 }

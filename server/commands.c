@@ -13,7 +13,7 @@
 #include "gorgona_utils.h"
 #include "commands.h"
 #include "admin_mesh.h"
-#include "alert_db.h"
+#include "alert_chaining.h"   /* full Recipient/Alert definitions */
 #include "snowflake.h"
 
 
@@ -1013,6 +1013,11 @@ static void process_mgmt_frame(int sub_index, char *frame) {
             n->last_seen = time(NULL);
             sub->node_ptr = n;
         }
+
+        /* Highest id the peer claims to hold: feeds the per-node replication
+         * lag in the status report. Written under SRV; handlers see a shadow. */
+        if (remote_max_id > g_conn.subscribers[sub_index].peer_max_id)
+            g_conn.subscribers[sub_index].peer_max_id = remote_max_id;
 
         /* [DISPATCH COMMANDS] */
         if (strcmp(cmd, "PING") == 0) {

@@ -41,6 +41,9 @@ void evq_discard(void);
 
 size_t evq_depth(void);
 
+/* Re-initialize queue locks in a forked child (see server_install_postfork_reset). */
+void evq_reinit_locks(void);
+
 /* Core worker thread entry: waits on the queue and dispatches through the
  * registered hook so the caller can wrap it in the server state lock. */
 typedef void (*core_dispatch_fn)(int slot, int fd, char *data);

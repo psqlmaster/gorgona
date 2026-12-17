@@ -85,6 +85,7 @@ void shutdown_handler(int sig) {
  * Just sets a flag to be processed in the main loop.
  */
 void reload_handler(int sig) {
+    (void)sig;
     reload_cfg_requested = 1;
 }
 
@@ -415,6 +416,7 @@ int main(int argc, char *argv[]) {
     }
 
     /* Sub-systems Initialization */
+    server_install_postfork_reset();   /* required by the forked metrics exporter */
     mesh_init(sync_psk);
     metrics_init_ssl();
     int cached_peers = mesh_load_peers_cache();
