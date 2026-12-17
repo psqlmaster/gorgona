@@ -422,6 +422,7 @@ bool is_local_ip(const char *ip) {
  * Now with symmetric resolution to prevent name/IP shadowing.
  */
 void mesh_discover_nodes(const char *payload, const char *sender_ip) {
+    (void)sender_ip;   /* kept in the signature for caller symmetry and future ACLs */
     if (!payload || *payload == '\0') return;
     char *copy = strdup(payload);
     if (!copy) return;

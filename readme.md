@@ -228,7 +228,14 @@ Build the project:
 make clean && make
 ```
 
-Builds `gorgona` (client) and `gorgonad` (server). Clean: `make clean`. Rebuild: `make rebuild`.
+Builds `gorgona` (client) and `gorgonad` (server). One binary only: `make client` or `make server`. Clean: `make clean`. Rebuild: `make rebuild`.
+
+For clangd or any other indexer, generate the compilation database from the real
+build flags (it is not committed; regenerate it after adding a source file):
+
+```bash
+make compile-commands
+```
 
 #### Install Client and Server
 [releases](https://github.com/psqlmaster/gorgona/releases) 📦

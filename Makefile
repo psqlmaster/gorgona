@@ -18,13 +18,14 @@ DEBUG_LDFLAGS :=
 # --- Debug Mode (Uncomment the lines below to enable debugging and Address Sanitizer) ---
 #OPT_FLAGS := -g -O0 -fsanitize=address
 #DEBUG_LDFLAGS := -fsanitize=address
-CFLAGS  := $(OPT_FLAGS) -std=gnu11 -Wall -pthread -Icommon -Iclient -D_XOPEN_SOURCE=700 -D_POSIX_C_SOURCE=200809L
+CFLAGS  := $(OPT_FLAGS) -std=gnu11 -Wall -Wextra -pthread -Icommon -Iclient -D_XOPEN_SOURCE=700 -D_POSIX_C_SOURCE=200809L
 # -pthread is required here: with glibc < 2.34 (Astra Linux 1.7) pthread_* lives
 # in a separate libpthread.so that the linker does not pull in from CFLAGS.
 LDFLAGS := $(DEBUG_LDFLAGS) -pthread -lssl -lcrypto -lm
 #
 # Test Environment Flags
-TEST_CFLAGS  := $(CFLAGS) $(shell pkg-config --cflags check 2>/dev/null || echo "")
+# Test stubs must match libc signatures, so their unused arguments are by design.
+TEST_CFLAGS  := $(CFLAGS) -Wno-unused-parameter $(shell pkg-config --cflags check 2>/dev/null || echo "")
 TEST_LDFLAGS := $(LDFLAGS) $(shell pkg-config --libs check 2>/dev/null || echo "-lcheck -lrt -lsubunit")
 #
 # --- Source File Definitions ---
@@ -57,9 +58,13 @@ TEST_EXEC := test/test_config test/test_alert_listen test/test_gorgona
 
 # --- Build Rules ---
 
-.PHONY: all clean rebuild test bench deb-changelog build-packages
+.PHONY: all client server clean rebuild test bench deb-changelog build-packages compile-commands
 
 all: gorgona gorgonad
+
+# Build one binary only
+client: gorgona
+server: gorgonad
 
 # Client Build 
 gorgona: $(CLIENT_OBJ)
@@ -121,6 +126,12 @@ build-packages:
 	@echo "Starting separate builds for Client ($(CLIENT_VER)) and Server ($(SERVER_VER))"
 	@chmod +x build_packages.sh
 	@./build_packages.sh "$(CLIENT_VER)" "$(SERVER_VER)"
+
+# --- IDE / clangd support ---
+# A committed compile_commands.json rotted twice (stale -std, missing files),
+# so it is generated from the real build flags. Run after adding a source file.
+compile-commands:
+	@python3 tools/gen_compile_commands.py
 
 # --- Cleaning ---
 clean:
