@@ -4,6 +4,7 @@
   </a>
 </p>
 
+[![Live Demo](https://img.shields.io/badge/Live%20Demo-gorgonad.mooo.com-brightgreen?style=flat-square&logo=googlechrome&logoColor=white)](http://gorgonad.mooo.com)
 [![GitHub release (latest by date)](https://img.shields.io/github/v/release/psqlmaster/gorgona?style=flat-square&color=blue)](https://github.com/psqlmaster/gorgona/releases)
 [![License](https://img.shields.io/badge/license-BSD--3--Clause-orange?style=flat-square)](license.txt)
 [![Security Policy](https://img.shields.io/badge/Security-Policy-238636?style=flat-square&logo=github)](SECURITY.md)
@@ -11,7 +12,34 @@
 [![Language: C11](https://img.shields.io/badge/Language-C11-00599C?style=flat-square&logo=c)](https://en.cppreference.com/w/c/11)
 [![Dependencies: OpenSSL only](https://img.shields.io/badge/Dependencies-OpenSSL%20only-brightgreen?style=flat-square)](Makefile)
 #### Gorgona Chain. Decentralized P2P Cron & Remote Execution Engine. End-to-End Encrypted, Time-Locked, and Resilient.  
+
 ---
+
+#### Quick Start Gorgona Stheno 
+
+![Gorgona Stheno demo: send a time-locked alert from the CLI, it unlocks on the dashboard at unlock_at](docs/demo.gif)
+
+> **Note:** Use the following credentials for demo access:
+> - **Username:** `demo`
+> - **Password:** `demo`
+
+##### Install / Update -> Gorgona Stheno
+
+One command does both: it installs the container on the first run and
+updates it afterwards. Your settings in `/etc/gorgona` and
+`/var/lib/gorgona` are **never deleted**.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/psqlmaster/gorgona/master/gorgona_stheno_install.sh | sudo bash
+```
+
+> ℹ️ Docker must already be installed. If it is not, the script tells you
+> and stops - it does not install Docker for you.
+
+- [Gorgona Stheno -> Web UI Documentation ↗](docs/Gorgona_Stheno.md)
+
+---
+
 ### Cryptographically Deterministic Immutable Ledger
 
 Every alert ingested into `gorgona` forms an unbreakable, mathematically provable linear ledger. Computing at **30+ GB/s** via XXH3, the mesh continuously enforces cryptographic continuity without blockchain overhead:
@@ -29,6 +57,8 @@ $$H_i = \text{XXH3-64}\Big(\text{ID}_i \;\parallel\; H_{i-1} \;\parallel\; \text
 
 --- 
 
+- [Quick Start Gorgona Stheno](#quick-start-gorgona-stheno) 
+  - [Gorgona Stheno -> Web UI Documentation ↗](docs/Gorgona_Stheno.md)
 - [Introduction](#introduction)
 - [Project Overview & Deep Dive (DeepWiki) ↗](https://deepwiki.com/psqlmaster/gorgona/1-gorgona:-overview)
 - [Features](#features)
@@ -39,8 +69,6 @@ $$H_i = \text{XXH3-64}\Big(\text{ID}_i \;\parallel\; H_{i-1} \;\parallel\; \text
   - [Gorgona stheno bridge http](plugins/stheno_bridge_http/readme.md)
   - [Distributed PostgreSQL High-Availability manager with LSN-based consensus and automated self-healing.](plugins/gfm/readme.md)
 - [Advantages](#advantages)
-- [Quick Start Gorgona Stheno](#quick-start-gorgona-stheno) 
-  - [Gorgona Stheno -> Web UI Documentation ↗](docs/Gorgona_Stheno.md)
 - [Quick Start](#quick-start)
 - [Installation](#installation)
   - [Install Client and Server](#install-client-and-server)
@@ -136,32 +164,7 @@ Gorgona is engineered for standard Linux servers and restricted embedded systems
 - **Storage longevity**: Optimized `mmap` I/O significantly reduces Flash memory wear-leveling cycles on routers and IoT devices.
 
 
-#### Quick Start Gorgona Stheno 
-
-[![docs/gorgona_stheno.png](docs/gorgona_stheno.jpg)](http://gorgonad.mooo.com)
-
-> **Note:** Use the following credentials for demo access:
-> - **Username:** `demo`
-> - **Password:** `demo`
-
-##### Install / Update -> Gorgona Stheno
-
-One command does both: it installs the container on the first run and
-updates it afterwards. Your settings in `/etc/gorgona` and
-`/var/lib/gorgona` are **never deleted**.
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/psqlmaster/gorgona/master/gorgona_stheno_install.sh | sudo bash
-```
-
-> ℹ️ Docker must already be installed. If it is not, the script tells you
-> and stops - it does not install Docker for you.
-
-- [Gorgona Stheno -> Web UI Documentation ↗](docs/Gorgona_Stheno.md)
-
----
-
-- Accessing the Dashboard
+#### Accessing the Dashboard
 
 1. **Open your browser** and go to: `https://<your-server-ip>:8000/`
    > **Note:** Make sure to use **HTTPS**, as it is required for modern browser features like Desktop Notifications and the Clipboard API.
