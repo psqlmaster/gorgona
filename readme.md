@@ -19,7 +19,7 @@
 
 ![Gorgona Stheno demo: send a time-locked alert from the CLI, it unlocks on the dashboard at unlock_at](docs/demo.gif)
 
-> **Note:** Use the following credentials for demo access:
+> **Note:** Use the following credentials for demo access at [https://gorgonad.mooo.com/](https://gorgonad.mooo.com/):
 > - **Username:** `demo`
 > - **Password:** `demo`
 
