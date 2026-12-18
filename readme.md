@@ -188,7 +188,7 @@ Gorgona is engineered for standard Linux servers and restricted embedded systems
 
 ```bash
 sudo apt update && sudo apt install -y libssl-dev git gcc make && \
-git clone --depth 1 https://github.com/psqlmaster/gorgona.git && \
+git clone https://github.com/psqlmaster/gorgona.git && \
 cd gorgona && make clean && make && sudo mkdir -p /etc/gorgona /var/lib/gorgona && \
 printf "[server]\nip = 46.138.247.148\nport = 7777\nsync_psk = BQQCyN8zo4La2lRSIQ2jLp5imEa0JzdXp2PKogP3\n" | sudo tee /etc/gorgona/gorgona.conf >/dev/null && \
 sudo mv RWTPQzuhzBw=.pub RWTPQzuhzBw=.key /etc/gorgona/ && sudo cp ./gorgona /usr/bin && sudo mkdir -p /var/lib/gorgona && \
@@ -197,19 +197,17 @@ sudo gorgona listen last 4 RWTPQzuhzBw=
 
 ### Installation
 
-Clone the repository:
-
-```bash
-git clone https://github.com/psqlmaster/gorgona.git
-cd gorgona
-```
-
 Minimal source-only checkout for building (skips `test/`, `plugins/`, `docs/` blobs entirely):
 
 ```bash
-git clone --depth 1 --filter=blob:none --sparse https://github.com/psqlmaster/gorgona.git
+git clone --filter=blob:none --sparse https://github.com/psqlmaster/gorgona.git && \
 cd gorgona && git sparse-checkout set common client server
 ```
+
+> Do not add `--depth 1` here: shallow clones fetch no tags, so `make` cannot
+> resolve the version via `git describe` and stamps binaries with `0.0.0`.
+> A blobless clone without `--depth` still stays small (~0.6 MB of history)
+> and keeps the `gorgona-v*` / `gorgonad-v*` tags that carry the version.
 
 Install dependencies (OpenSSL required):
 
