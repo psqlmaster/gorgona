@@ -871,10 +871,10 @@ static void handle_text_line(int i, Subscriber *sub, int sd) {
                                             log_event("WARN", sd, sub->ip_address, sub->port, "Unauthorized status request");
                                             enqueue_text_only(i, "Error: Unauthorized\n", 19);
                                         } else {
-                                            /* Maintenance first: the report must show the numbers
-                                             * after cleanup, not the stale ones before it. */
-                                            run_global_maintenance();
-
+                                            /* Never call run_global_maintenance() here: the conn loop
+                                             * holds g_srv_lock while workers hold shard locks and wait
+                                             * for SRV, so maintenance under SRV deadlocks (AB-BA).
+                                             * The periodic cycle runs the same pass without SRV held. */
                                             char status_msg[8192];
                                             int pos = build_status_report(sd, status_msg, sizeof(status_msg));
                                             enqueue_text_only(i, status_msg, pos);
