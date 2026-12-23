@@ -201,9 +201,15 @@ Minimal source-only checkout for building (skips `test/`, `plugins/`, `docs/` bl
 
 ```bash
 git clone --filter=blob:none --sparse https://github.com/psqlmaster/gorgona.git && \
-cd gorgona && git sparse-checkout set common client server
+cd gorgona && git sparse-checkout init --cone && git sparse-checkout set common client server
 ```
 
+> `init --cone` is required on git older than 2.37 (e.g. Astra Linux 1.7 ships
+> git 2.30): there `sparse-checkout set` defaults to non-cone patterns and
+> checks out only the listed directories, dropping root-level files including
+> the `Makefile`, so `make` fails with "No rule to make target 'clean'".
+> Cone mode always keeps root files; on git >= 2.37 the flag is a no-op.
+>
 > Do not add `--depth 1` here: shallow clones fetch no tags, so `make` cannot
 > resolve the version via `git describe` and stamps binaries with `0.0.0`.
 > A blobless clone without `--depth` still stays small (~0.6 MB of history)
